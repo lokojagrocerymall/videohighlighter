@@ -34,7 +34,7 @@ export default function Home() {
 
   async function uploadParts(file, uploadId, key, startPart, doneParts) {
     try {
-      const CHUNK = 5*1024*1024
+      const CHUNK = 3*1024*1024 // 3MB - Vercel limit safe
       const totalParts = Math.ceil(file.size / CHUNK)
       let parts = [...doneParts]
 
@@ -55,20 +55,13 @@ export default function Home() {
           try {
             setStatus(`Uploading part ${partNumber}/${totalParts} (try ${attempt}) - ${Math.round((i/totalParts)*100)}%`)
 
-            // --- SIGN STEP (Vercel) ---
-            let sData
+            // --- PUT THROUGH VERCEL (no direct R2) ---
             try {
-              const s = await fetch('/api/r2', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ action:'sign', key, uploadId, partNumber }) })
-              sData = await s.json()
-              if (!s.ok || !sData.url) throw new Error('SIGN-API: ' + (sData.error || s.status))
-            } catch(e) { throw new Error('SIGN FAILED: ' + e.message) }
-
-            // --- PUT STEP (Browser -> R2) ---
-            try {
-              const res = await fetch(sData.url, { method:'PUT', body: chunk })
-              if (!res.ok) throw new Error('PUT status ' + res.status)
-              etag = res.headers.get('ETag')?.replace(/"/g,'')
-            } catch(e) { throw new Error('PUT-TO-R2 FAILED: ' + e.message) }
+              const res = await fetch(`/api/r2?action=putPart&key=${encodeURIComponent(key)}&uploadId=${encodeURIComponent(uploadId)}&partNumber=${partNumber}`, { method:'POST', body: chunk })
+              const d = await res.json()
+              if (!res.ok || !d.etag) throw new Error('PUT status ' + res.status + ' ' + (d.error || ''))
+              etag = d.etag
+            } catch(e) { throw new Error('PUT-VIA-VERCEL FAILED: ' + e.message) }
 
             break
           } catch (err) {
@@ -111,7 +104,7 @@ export default function Home() {
     <div style={{ maxWidth:500, margin:'40px auto', padding:20, fontFamily:'sans-serif' }}>
       <h1>VideoHighlighter 🎬</h1>
       <p>Upload a 2hr video. Get a 30s - 3min highlight.</p>
-      <p style={{ fontSize:13, color:'#555' }}>R2 - No 100MB limit. 5MB chunks. Pause / Resume works.</p>
+      <p style={{ fontSize:13, color:'#555' }}>R2 - No 100MB limit. 3MB chunks via Vercel. Pause / Resume works.</p>
       <input type="file" accept="video/*" onChange={e=>{ setFile(e.target.files[0]); setProgress(0); setStatus('') }} />
       {file && <p style={{fontSize:14}}>Selected: {file.name} - {formatSize(file.size)}</p>}
       <br/>
