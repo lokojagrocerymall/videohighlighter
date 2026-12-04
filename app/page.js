@@ -34,7 +34,7 @@ export default function Home() {
 
   async function uploadParts(file, uploadId, key, startPart, doneParts) {
     try {
-      const CHUNK = 1*1024*1024 // 1MB - smallest, safest
+      const CHUNK = 1*1024*1024 // 1MB - test only
       const totalParts = Math.ceil(file.size / CHUNK)
       let parts = [...doneParts]
 
@@ -51,22 +51,25 @@ export default function Home() {
         const partNumber = i + 1
 
         let etag = null
-        for (let attempt = 1; attempt <= 3; attempt++) {
+        for (let attempt = 1; attempt <= 5; attempt++) {
           try {
             setStatus(`Uploading part ${partNumber}/${totalParts} (try ${attempt}) - ${Math.round((i/totalParts)*100)}%`)
 
-            // --- PUT THROUGH VERCEL (no direct R2) ---
+            // 20s timeout - fail fast instead of hanging
+            const controller = new AbortController()
+            const timer = setTimeout(() => controller.abort(), 20000)
             try {
-              const res = await fetch(`/api/r2?action=putPart&key=${encodeURIComponent(key)}&uploadId=${encodeURIComponent(uploadId)}&partNumber=${partNumber}`, { method:'POST', body: chunk })
+              const res = await fetch(`/api/r2?action=putPart&key=${encodeURIComponent(key)}&uploadId=${encodeURIComponent(uploadId)}&partNumber=${partNumber}`, { method:'POST', body: chunk, signal: controller.signal })
               const d = await res.json()
               if (!res.ok || !d.etag) throw new Error('PUT status ' + res.status + ' ' + (d.error || ''))
               etag = d.etag
-            } catch(e) { throw new Error('PUT-VIA-VERCEL FAILED: ' + e.message) }
+            } finally { clearTimeout(timer) }
 
             break
           } catch (err) {
-            if (attempt === 3) throw err
-            await new Promise(r => setTimeout(r, 2000 * attempt))
+            if (attempt === 5) throw err
+            setStatus(`Part ${partNumber} stalled, retrying in 2s...`)
+            await new Promise(r => setTimeout(r, 2000))
           }
         }
         parts.push({ ETag: etag, PartNumber: partNumber })
