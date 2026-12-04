@@ -34,7 +34,7 @@ export default function Home() {
 
   async function uploadParts(file, uploadId, key, startPart, doneParts) {
     try {
-      const CHUNK = 3*1024*1024 // 3MB - Vercel limit safe
+      const CHUNK = 1*1024*1024 // 1MB - smallest, safest
       const totalParts = Math.ceil(file.size / CHUNK)
       let parts = [...doneParts]
 
@@ -104,7 +104,7 @@ export default function Home() {
     <div style={{ maxWidth:500, margin:'40px auto', padding:20, fontFamily:'sans-serif' }}>
       <h1>VideoHighlighter 🎬</h1>
       <p>Upload a 2hr video. Get a 30s - 3min highlight.</p>
-      <p style={{ fontSize:13, color:'#555' }}>R2 - No 100MB limit. 3MB chunks via Vercel. Pause / Resume works.</p>
+      <p style={{ fontSize:13, color:'#555' }}>R2 - No 100MB limit. 1MB chunks via Vercel. Pause / Resume works.</p>
       <input type="file" accept="video/*" onChange={e=>{ setFile(e.target.files[0]); setProgress(0); setStatus('') }} />
       {file && <p style={{fontSize:14}}>Selected: {file.name} - {formatSize(file.size)}</p>}
       <br/>
