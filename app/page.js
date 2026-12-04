@@ -34,7 +34,7 @@ export default function Home() {
 
   async function uploadParts(file, uploadId, key, startPart, doneParts) {
     try {
-      const CHUNK = 1*1024*1024 // 1MB - test only
+      const CHUNK = 256*1024 // 256KB - works on slow 4G
       const totalParts = Math.ceil(file.size / CHUNK)
       let parts = [...doneParts]
 
@@ -54,17 +54,14 @@ export default function Home() {
         for (let attempt = 1; attempt <= 5; attempt++) {
           try {
             setStatus(`Uploading part ${partNumber}/${totalParts} (try ${attempt}) - ${Math.round((i/totalParts)*100)}%`)
-
-            // 20s timeout - fail fast instead of hanging
             const controller = new AbortController()
-            const timer = setTimeout(() => controller.abort(), 20000)
+            const timer = setTimeout(() => controller.abort(), 60000) // 60s
             try {
               const res = await fetch(`/api/r2?action=putPart&key=${encodeURIComponent(key)}&uploadId=${encodeURIComponent(uploadId)}&partNumber=${partNumber}`, { method:'POST', body: chunk, signal: controller.signal })
               const d = await res.json()
               if (!res.ok || !d.etag) throw new Error('PUT status ' + res.status + ' ' + (d.error || ''))
               etag = d.etag
             } finally { clearTimeout(timer) }
-
             break
           } catch (err) {
             if (attempt === 5) throw err
@@ -75,7 +72,6 @@ export default function Home() {
         parts.push({ ETag: etag, PartNumber: partNumber })
         ref.current.uploadedParts = parts
         ref.current.nextPart = i + 1
-
         const pct = Math.round(((i+1)/totalParts)*100)
         setProgress(pct)
         setStatus(`Uploading: ${formatSize(end)} / ${formatSize(file.size)} - ${pct}%`)
@@ -107,7 +103,7 @@ export default function Home() {
     <div style={{ maxWidth:500, margin:'40px auto', padding:20, fontFamily:'sans-serif' }}>
       <h1>VideoHighlighter 🎬</h1>
       <p>Upload a 2hr video. Get a 30s - 3min highlight.</p>
-      <p style={{ fontSize:13, color:'#555' }}>R2 - No 100MB limit. 1MB chunks via Vercel. Pause / Resume works.</p>
+      <p style={{ fontSize:13, color:'#555' }}>R2 - No 100MB limit. 256KB chunks via Vercel. Pause / Resume works.</p>
       <input type="file" accept="video/*" onChange={e=>{ setFile(e.target.files[0]); setProgress(0); setStatus('') }} />
       {file && <p style={{fontSize:14}}>Selected: {file.name} - {formatSize(file.size)}</p>}
       <br/>
