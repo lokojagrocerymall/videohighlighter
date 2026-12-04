@@ -34,7 +34,7 @@ export default function Home() {
 
   async function uploadParts(file, uploadId, key, startPart, doneParts) {
     try {
-      const CHUNK = 5*1024*1024 // 5MB - much safer on 4G
+      const CHUNK = 5*1024*1024
       const totalParts = Math.ceil(file.size / CHUNK)
       let parts = [...doneParts]
 
@@ -50,26 +50,34 @@ export default function Home() {
         const chunk = file.slice(start, end)
         const partNumber = i + 1
 
-        // Retry each part up to 3 times
         let etag = null
         for (let attempt = 1; attempt <= 3; attempt++) {
           try {
             setStatus(`Uploading part ${partNumber}/${totalParts} (try ${attempt}) - ${Math.round((i/totalParts)*100)}%`)
-            const s = await fetch('/api/r2', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ action:'sign', key, uploadId, partNumber }) })
-            const sData = await s.json()
-            if (!s.ok || !sData.url) throw new Error(sData.error || 'Sign failed')
 
-            const res = await fetch(sData.url, { method:'PUT', body: chunk })
-            if (!res.ok) throw new Error('R2 PUT failed ' + res.status)
-            etag = res.headers.get('ETag')?.replace(/"/g,'')
-            break // success - exit retry loop
+            // --- SIGN STEP (Vercel) ---
+            let sData
+            try {
+              const s = await fetch('/api/r2', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ action:'sign', key, uploadId, partNumber }) })
+              sData = await s.json()
+              if (!s.ok || !sData.url) throw new Error('SIGN-API: ' + (sData.error || s.status))
+            } catch(e) { throw new Error('SIGN FAILED: ' + e.message) }
+
+            // --- PUT STEP (Browser -> R2) ---
+            try {
+              const res = await fetch(sData.url, { method:'PUT', body: chunk })
+              if (!res.ok) throw new Error('PUT status ' + res.status)
+              etag = res.headers.get('ETag')?.replace(/"/g,'')
+            } catch(e) { throw new Error('PUT-TO-R2 FAILED: ' + e.message) }
+
+            break
           } catch (err) {
             if (attempt === 3) throw err
-            await new Promise(r => setTimeout(r, 2000 * attempt)) // wait 2s, 4s
+            await new Promise(r => setTimeout(r, 2000 * attempt))
           }
         }
         parts.push({ ETag: etag, PartNumber: partNumber })
-        ref.current.uploadedParts = parts // SAVE after every part - so Resume works
+        ref.current.uploadedParts = parts
         ref.current.nextPart = i + 1
 
         const pct = Math.round(((i+1)/totalParts)*100)
@@ -87,7 +95,6 @@ export default function Home() {
       setProgress(100)
       setHighlight(key)
     } catch (e) {
-      // Save progress so Resume can continue
       setStatus('ERROR: ' + e.message + ' - Tap Resume to continue.')
     }
   }
