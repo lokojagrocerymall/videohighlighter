@@ -18,7 +18,6 @@ export async function POST(req) {
     if (!Bucket || !process.env.R2_ENDPOINT) {
       return Response.json({ error: 'Missing R2 env vars: R2_BUCKET or R2_ENDPOINT' }, { status: 500 })
     }
-
     if (action === 'start') {
       const cmd = new CreateMultipartUploadCommand({ Bucket, Key: key, ContentType: 'video/mp4' })
       const res = await s3.send(cmd)
