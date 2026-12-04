@@ -6,7 +6,7 @@ export default function Home() {
   const [status, setStatus] = useState('')
   const [progress, setProgress] = useState(0)
   const [highlight, setHighlight] = useState(null)
-  const ref = useRef({ paused: false, uploadedParts: [], uploadId: '', key: '' })
+  const ref = useRef({ paused: false, uploadedParts: [], uploadId: '', key: '', nextPart: 0 })
 
   function formatSize(b) {
     if (b >= 1024**3) return (b/1024**3).toFixed(2)+' GB'
@@ -18,13 +18,14 @@ export default function Home() {
     try {
       const key = Date.now() + '-' + file.name.replace(/[^a-zA-Z0-9.-]/g,'_')
       setStatus('Starting upload...')
+      setProgress(0)
       const r = await fetch('/api/r2', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ action:'start', key }) })
       const data = await r.json()
       if (!r.ok || !data.uploadId) {
         setStatus('ERROR: ' + (data.error || 'Start failed - check R2 env vars in Vercel'))
         return
       }
-      ref.current = { paused:false, uploadedParts:[], uploadId: data.uploadId, key }
+      ref.current = { paused:false, uploadedParts:[], uploadId: data.uploadId, key, nextPart: 0 }
       await uploadParts(file, data.uploadId, key, 0, [])
     } catch (e) {
       setStatus('ERROR: ' + e.message)
@@ -33,7 +34,7 @@ export default function Home() {
 
   async function uploadParts(file, uploadId, key, startPart, doneParts) {
     try {
-      const CHUNK = 20*1024*1024
+      const CHUNK = 5*1024*1024 // 5MB - much safer on 4G
       const totalParts = Math.ceil(file.size / CHUNK)
       let parts = [...doneParts]
 
@@ -49,20 +50,27 @@ export default function Home() {
         const chunk = file.slice(start, end)
         const partNumber = i + 1
 
-        const s = await fetch('/api/r2', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ action:'sign', key, uploadId, partNumber }) })
-        const sData = await s.json()
-        if (!s.ok || !sData.url) {
-          setStatus('ERROR signing part ' + partNumber + ': ' + (sData.error || 'Failed'))
-          return
-        }
+        // Retry each part up to 3 times
+        let etag = null
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          try {
+            setStatus(`Uploading part ${partNumber}/${totalParts} (try ${attempt}) - ${Math.round((i/totalParts)*100)}%`)
+            const s = await fetch('/api/r2', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ action:'sign', key, uploadId, partNumber }) })
+            const sData = await s.json()
+            if (!s.ok || !sData.url) throw new Error(sData.error || 'Sign failed')
 
-        const res = await fetch(sData.url, { method:'PUT', body: chunk })
-        if (!res.ok) {
-          setStatus('ERROR uploading part ' + partNumber + ': R2 PUT failed ' + res.status)
-          return
+            const res = await fetch(sData.url, { method:'PUT', body: chunk })
+            if (!res.ok) throw new Error('R2 PUT failed ' + res.status)
+            etag = res.headers.get('ETag')?.replace(/"/g,'')
+            break // success - exit retry loop
+          } catch (err) {
+            if (attempt === 3) throw err
+            await new Promise(r => setTimeout(r, 2000 * attempt)) // wait 2s, 4s
+          }
         }
-        const etag = res.headers.get('ETag')?.replace(/"/g,'')
         parts.push({ ETag: etag, PartNumber: partNumber })
+        ref.current.uploadedParts = parts // SAVE after every part - so Resume works
+        ref.current.nextPart = i + 1
 
         const pct = Math.round(((i+1)/totalParts)*100)
         setProgress(pct)
@@ -79,7 +87,8 @@ export default function Home() {
       setProgress(100)
       setHighlight(key)
     } catch (e) {
-      setStatus('ERROR: ' + e.message)
+      // Save progress so Resume can continue
+      setStatus('ERROR: ' + e.message + ' - Tap Resume to continue.')
     }
   }
 
@@ -95,7 +104,7 @@ export default function Home() {
     <div style={{ maxWidth:500, margin:'40px auto', padding:20, fontFamily:'sans-serif' }}>
       <h1>VideoHighlighter 🎬</h1>
       <p>Upload a 2hr video. Get a 30s - 3min highlight.</p>
-      <p style={{ fontSize:13, color:'#555' }}>R2 - No 100MB limit. 20MB chunks. Pause / Resume works.</p>
+      <p style={{ fontSize:13, color:'#555' }}>R2 - No 100MB limit. 5MB chunks. Pause / Resume works.</p>
       <input type="file" accept="video/*" onChange={e=>{ setFile(e.target.files[0]); setProgress(0); setStatus('') }} />
       {file && <p style={{fontSize:14}}>Selected: {file.name} - {formatSize(file.size)}</p>}
       <br/>
