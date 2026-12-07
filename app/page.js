@@ -17,7 +17,6 @@ export default function Home() {
   async function handleUpload() {
     if (!file) return alert('Choose a video first')
     try {
-      // Keep screen awake on mobile if possible
       try { await navigator.wakeLock?.request('screen') } catch {}
       const key = Date.now() + '-' + file.name.replace(/[^a-zA-Z0-9.-]/g,'_')
       setStatus('Starting upload...')
@@ -37,7 +36,7 @@ export default function Home() {
 
   async function uploadParts(file, uploadId, key, startPart, doneParts) {
     try {
-      const CHUNK = 1024*1024 // 1MB - fewer requests, better for mobile
+      const CHUNK = 1024*1024
       const totalParts = Math.ceil(file.size / CHUNK)
       let parts = [...doneParts]
       for (let i = startPart; i < totalParts; i++) {
@@ -53,14 +52,12 @@ export default function Home() {
         const partNumber = i + 1
         let etag = null
         let attempt = 0
-        // Unlimited retries - never give up on mobile data
         while (!etag) {
           attempt++
           try {
             const t0 = Date.now()
             setStatus(`Uploading part ${partNumber}/${totalParts} (try ${attempt}) - ${Math.round((i/totalParts)*100)}%`)
-            // NO AbortController timeout - slow parts are allowed to finish
-            const res = await fetch(`${WORKER}/part?key=${encodeURIComponent(key)}&uploadId=${encodeURIComponent(uploadId)}&partNumber=${partNumber}`, { method:'POST', body: chunk, keepalive: true })
+            const res = await fetch(`${WORKER}/part?key=${encodeURIComponent(key)}&uploadId=${encodeURIComponent(uploadId)}&partNumber=${partNumber}`, { method:'POST', body: chunk })
             const d = await res.json()
             if (!res.ok || !d.etag) throw new Error('PUT status ' + res.status + ' ' + (d.error || ''))
             etag = d.etag
@@ -68,7 +65,7 @@ export default function Home() {
             const speed = (chunk.size/1024/secs).toFixed(1)
             setStatus(`Part ${partNumber} done at ${speed} KB/s`)
           } catch (err) {
-            const wait = Math.min(30000, 2000 * attempt) // 2s, 4s, 6s... max 30s
+            const wait = Math.min(30000, 2000 * attempt)
             setStatus(`Part ${partNumber} failed (${err.message}). Retrying in ${wait/1000}s - will keep trying, don't close.`)
             await new Promise(r => setTimeout(r, wait))
           }
