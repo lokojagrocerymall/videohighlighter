@@ -17,6 +17,8 @@ export default function Home() {
   async function handleUpload() {
     if (!file) return alert('Choose a video first')
     try {
+      // Keep screen awake on mobile if possible
+      try { await navigator.wakeLock?.request('screen') } catch {}
       const key = Date.now() + '-' + file.name.replace(/[^a-zA-Z0-9.-]/g,'_')
       setStatus('Starting upload...')
       setProgress(0)
@@ -35,7 +37,7 @@ export default function Home() {
 
   async function uploadParts(file, uploadId, key, startPart, doneParts) {
     try {
-      const CHUNK = 256*1024
+      const CHUNK = 1024*1024 // 1MB - fewer requests, better for mobile
       const totalParts = Math.ceil(file.size / CHUNK)
       let parts = [...doneParts]
       for (let i = startPart; i < totalParts; i++) {
@@ -50,22 +52,25 @@ export default function Home() {
         const chunk = file.slice(start, end)
         const partNumber = i + 1
         let etag = null
-        for (let attempt = 1; attempt <= 5; attempt++) {
+        let attempt = 0
+        // Unlimited retries - never give up on mobile data
+        while (!etag) {
+          attempt++
           try {
+            const t0 = Date.now()
             setStatus(`Uploading part ${partNumber}/${totalParts} (try ${attempt}) - ${Math.round((i/totalParts)*100)}%`)
-            const controller = new AbortController()
-            const timer = setTimeout(() => controller.abort(), 60000)
-            try {
-              const res = await fetch(`${WORKER}/part?key=${encodeURIComponent(key)}&uploadId=${encodeURIComponent(uploadId)}&partNumber=${partNumber}`, { method:'POST', body: chunk, signal: controller.signal })
-              const d = await res.json()
-              if (!res.ok || !d.etag) throw new Error('PUT status ' + res.status + ' ' + (d.error || ''))
-              etag = d.etag
-            } finally { clearTimeout(timer) }
-            break
+            // NO AbortController timeout - slow parts are allowed to finish
+            const res = await fetch(`${WORKER}/part?key=${encodeURIComponent(key)}&uploadId=${encodeURIComponent(uploadId)}&partNumber=${partNumber}`, { method:'POST', body: chunk, keepalive: true })
+            const d = await res.json()
+            if (!res.ok || !d.etag) throw new Error('PUT status ' + res.status + ' ' + (d.error || ''))
+            etag = d.etag
+            const secs = Math.max(1, (Date.now()-t0)/1000)
+            const speed = (chunk.size/1024/secs).toFixed(1)
+            setStatus(`Part ${partNumber} done at ${speed} KB/s`)
           } catch (err) {
-            if (attempt === 5) throw err
-            setStatus(`Part ${partNumber} stalled, retrying in 2s...`)
-            await new Promise(r => setTimeout(r, 2000))
+            const wait = Math.min(30000, 2000 * attempt) // 2s, 4s, 6s... max 30s
+            setStatus(`Part ${partNumber} failed (${err.message}). Retrying in ${wait/1000}s - will keep trying, don't close.`)
+            await new Promise(r => setTimeout(r, wait))
           }
         }
         parts.push({ ETag: etag, PartNumber: partNumber })
@@ -101,7 +106,7 @@ export default function Home() {
     <div style={{ maxWidth:500, margin:'40px auto', padding:20, fontFamily:'sans-serif' }}>
       <h1>VideoHighlighter 🎬</h1>
       <p>Upload a 2hr video. Get a 30s - 3min highlight.</p>
-      <p style={{ fontSize:13, color:'#555' }}>R2 - No 100MB limit. 256KB chunks via Cloudflare Worker. Pause / Resume works.</p>
+      <p style={{ fontSize:13, color:'#555' }}>R2 - No 100MB limit. 1MB chunks via Cloudflare Worker. Pause / Resume works. Built for mobile data.</p>
       <input type="file" accept="video/*" onChange={e=>{ setFile(e.target.files[0]); setProgress(0); setStatus('') }} />
       {file && <p style={{fontSize:14}}>Selected: {file.name} - {formatSize(file.size)}</p>}
       <br/>
