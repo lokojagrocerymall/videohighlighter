@@ -2,6 +2,7 @@
 import { useState, useRef } from 'react'
 
 export default function Home() {
+  const WORKER = 'https://muddy-star-f97f.lokojagrocerymall.workers.dev'
   const [file, setFile] = useState(null)
   const [status, setStatus] = useState('')
   const [progress, setProgress] = useState(0)
@@ -19,10 +20,10 @@ export default function Home() {
       const key = Date.now() + '-' + file.name.replace(/[^a-zA-Z0-9.-]/g,'_')
       setStatus('Starting upload...')
       setProgress(0)
-      const r = await fetch('/api/r2', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ action:'start', key }) })
+      const r = await fetch(`${WORKER}/start?key=${encodeURIComponent(key)}`, { method:'POST' })
       const data = await r.json()
       if (!r.ok || !data.uploadId) {
-        setStatus('ERROR: ' + (data.error || 'Start failed - check R2 env vars in Vercel'))
+        setStatus('ERROR: ' + (data.error || 'Start failed - check R2 binding in Worker'))
         return
       }
       ref.current = { paused:false, uploadedParts:[], uploadId: data.uploadId, key, nextPart: 0 }
@@ -34,10 +35,9 @@ export default function Home() {
 
   async function uploadParts(file, uploadId, key, startPart, doneParts) {
     try {
-      const CHUNK = 256*1024 // 256KB - works on slow 4G
+      const CHUNK = 256*1024
       const totalParts = Math.ceil(file.size / CHUNK)
       let parts = [...doneParts]
-
       for (let i = startPart; i < totalParts; i++) {
         if (ref.current.paused) {
           ref.current.uploadedParts = parts
@@ -49,15 +49,14 @@ export default function Home() {
         const end = Math.min(start + CHUNK, file.size)
         const chunk = file.slice(start, end)
         const partNumber = i + 1
-
         let etag = null
         for (let attempt = 1; attempt <= 5; attempt++) {
           try {
             setStatus(`Uploading part ${partNumber}/${totalParts} (try ${attempt}) - ${Math.round((i/totalParts)*100)}%`)
             const controller = new AbortController()
-            const timer = setTimeout(() => controller.abort(), 60000) // 60s
+            const timer = setTimeout(() => controller.abort(), 60000)
             try {
-              const res = await fetch(`/api/r2?action=putPart&key=${encodeURIComponent(key)}&uploadId=${encodeURIComponent(uploadId)}&partNumber=${partNumber}`, { method:'POST', body: chunk, signal: controller.signal })
+              const res = await fetch(`${WORKER}/part?key=${encodeURIComponent(key)}&uploadId=${encodeURIComponent(uploadId)}&partNumber=${partNumber}`, { method:'POST', body: chunk, signal: controller.signal })
               const d = await res.json()
               if (!res.ok || !d.etag) throw new Error('PUT status ' + res.status + ' ' + (d.error || ''))
               etag = d.etag
@@ -76,8 +75,7 @@ export default function Home() {
         setProgress(pct)
         setStatus(`Uploading: ${formatSize(end)} / ${formatSize(file.size)} - ${pct}%`)
       }
-
-      const c = await fetch('/api/r2', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ action:'complete', key, uploadId, parts }) })
+      const c = await fetch(`${WORKER}/complete?key=${encodeURIComponent(key)}&uploadId=${encodeURIComponent(uploadId)}`, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ parts }) })
       const cData = await c.json()
       if (!c.ok) {
         setStatus('ERROR completing: ' + (cData.error || 'Failed'))
@@ -103,7 +101,7 @@ export default function Home() {
     <div style={{ maxWidth:500, margin:'40px auto', padding:20, fontFamily:'sans-serif' }}>
       <h1>VideoHighlighter 🎬</h1>
       <p>Upload a 2hr video. Get a 30s - 3min highlight.</p>
-      <p style={{ fontSize:13, color:'#555' }}>R2 - No 100MB limit. 256KB chunks via Vercel. Pause / Resume works.</p>
+      <p style={{ fontSize:13, color:'#555' }}>R2 - No 100MB limit. 256KB chunks via Cloudflare Worker. Pause / Resume works.</p>
       <input type="file" accept="video/*" onChange={e=>{ setFile(e.target.files[0]); setProgress(0); setStatus('') }} />
       {file && <p style={{fontSize:14}}>Selected: {file.name} - {formatSize(file.size)}</p>}
       <br/>
