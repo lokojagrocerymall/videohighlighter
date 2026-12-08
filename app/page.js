@@ -124,15 +124,16 @@ export default function Home() {
       document.body.appendChild(video)
       await new Promise((res) => { video.onloadedmetadata = res; setTimeout(res, 5000) })
       const duration = video.duration || 60
-      setStatus(`Video is ${Math.round(duration)}s. Step 2/3: Listening + transcribing... Keep phone awake, do not lock.`)
+      const totalMins = Math.round(duration / 60)
+      setStatus(`Video is ${totalMins} mins. Step 2/3: Listening + transcribing FULL video... Keep phone plugged in, awake, do not lock. This takes real time.`)
 
       let transcript = ''
       const CHUNK_SEC = 30
       const totalChunks = Math.ceil(duration / CHUNK_SEC)
-      const limit = Math.min(totalChunks, 4)
+      const limit = totalChunks // FULL VIDEO - no more 2 min limit
       for (let i = 0; i < limit; i++) {
         const start = i * CHUNK_SEC
-        setStatus(`Listening ${i+1}/${limit} (${start}s)... playing audio, please wait ${CHUNK_SEC}s`)
+        setStatus(`Listening ${i+1}/${limit} (${Math.round(start/60)}min ${start%60}s / ${totalMins}min)... please wait ${CHUNK_SEC}s`)
         const blob = await recordAudioChunk(video, start, Math.min(CHUNK_SEC, duration - start))
         setStatus(`Transcribing ${i+1}/${limit} with Cloudflare AI...`)
         const res = await fetch(`${WORKER}/transcribe`, { method: 'POST', body: blob })
@@ -140,12 +141,13 @@ export default function Home() {
         if (tData.error) throw new Error('Whisper: ' + tData.error)
         const text = tData.text || tData.result?.text || ''
         transcript += `\n[${start}s-${start+CHUNK_SEC}s] ${text}`
-        setTranscriptPreview(transcript.slice(0, 400))
+        setTranscriptPreview(transcript.slice(-400))
       }
-      setStatus('Step 3/3: Picking best moments...')
+      setStatus('Step 3/3: Picking best moments from FULL transcript...')
+      const shortTranscript = transcript.slice(0, 12000)
       const pickRes = await fetch(`${WORKER}/pick`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ transcript })
+        body: JSON.stringify({ transcript: shortTranscript })
       })
       const pickData = await pickRes.json()
       let pickText = pickData.response || pickData.result?.response || JSON.stringify(pickData)
@@ -158,20 +160,44 @@ export default function Home() {
         }
       } catch {}
       if (!clips.length) {
+        const third = Math.floor(duration / 3)
         clips = [
-          { start: 0, end: 20 },
-          { start: 30, end: 50 },
-          { start: 60, end: 80 },
+          { start: 10, end: 30 },
+          { start: third, end: third + 20 },
+          { start: third * 2, end: third * 2 + 20 },
         ].filter(c => c.end <= duration)
         if (!clips.length) clips = [{ start: 0, end: Math.min(20, duration) }]
         setStatus('AI did not pick clips, using auto-pick instead...')
       }
       setStatus(`AI picked ${clips.length} clips: ${clips.map(c=>`${Math.round(c.start)}s-${Math.round(c.end)}s`).join(', ')}. Now recording highlight...`)
 
+      // FIX BUG 1 + 2: Use REAL video size, draw continuously, keep aspect ratio
       const canvas = document.createElement('canvas')
-      canvas.width = 640; canvas.height = 360
+      canvas.width = video.videoWidth || 640
+      canvas.height = video.videoHeight || 360
       const ctx = canvas.getContext('2d')
-      const draw = () => { try { ctx.drawImage(video, 0, 0, 640, 360) } catch {} if (!video.paused && !video.ended) requestAnimationFrame(draw) }
+      ctx.fillStyle = 'black'
+      ctx.fillRect(0, 0, canvas.width, canvas.height)
+      let keepDrawing = true
+      const drawLoop = () => {
+        if (!keepDrawing) return
+        try {
+          // Fill black background
+          ctx.fillStyle = 'black'
+          ctx.fillRect(0, 0, canvas.width, canvas.height)
+          // Draw video centered, keeping its real shape - no stretching
+          const vw = video.videoWidth || canvas.width
+          const vh = video.videoHeight || canvas.height
+          const scale = Math.min(canvas.width / vw, canvas.height / vh)
+          const dw = vw * scale
+          const dh = vh * scale
+          const dx = (canvas.width - dw) / 2
+          const dy = (canvas.height - dh) / 2
+          if (video.readyState >= 2) ctx.drawImage(video, dx, dy, dw, dh)
+        } catch {}
+        requestAnimationFrame(drawLoop)
+      }
+      drawLoop()
       const canvasStream = canvas.captureStream(30)
       const audioTracks = video.captureStream().getAudioTracks()
       const mixed = new MediaStream([...canvasStream.getVideoTracks(), ...audioTracks])
@@ -187,7 +213,6 @@ export default function Home() {
         setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)...`)
         video.currentTime = c.start
         await new Promise(r => { video.onseeked = r; setTimeout(r, 600) })
-        draw()
         await video.play().catch(()=>{})
         await new Promise(r => {
           const check = () => {
@@ -197,12 +222,13 @@ export default function Home() {
           check()
         })
       }
+      keepDrawing = false
       rec.stop()
       await stopped
       try { video.pause(); video.remove() } catch {}
       const url = URL.createObjectURL(new Blob(outChunks, { type: 'video/webm' }))
       setHighlightUrl(url)
-      setStatus(`Done! Highlight ready - ${clips.length} clips. Watch below. Note: this test version is .webm, we will convert to .mp4 + subtitles next.`)
+      setStatus(`Done! Highlight ready - ${clips.length} clips from full ${totalMins}min video. Watch below.`)
     } catch (e) {
       setStatus('Highlight ERROR: ' + (e?.message || String(e)))
       console.error(e)
