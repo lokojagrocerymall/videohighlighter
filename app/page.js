@@ -111,7 +111,8 @@ export default function Home() {
       const { fetchFile, toBlobURL } = await import('@ffmpeg/util')
       const ffmpeg = new FFmpeg()
       ffmpeg.on('log', ({ message }) => console.log(message))
-      const base = 'https://unpkg.com/@ffmpeg/core@0.12.6/dist/esm'
+      // FIXED: jsDelivr instead of unpkg
+      const base = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/esm'
       await ffmpeg.load({
         coreURL: await toBlobURL(`${base}/ffmpeg-core.js`, 'text/javascript'),
         wasmURL: await toBlobURL(`${base}/ffmpeg-core.wasm`, 'application/wasm'),
@@ -119,7 +120,6 @@ export default function Home() {
 
       await ffmpeg.writeFile('input.mp4', await fetchFile(file))
 
-      // Get duration from video element
       const duration = await new Promise((resolve) => {
         const v = document.createElement('video')
         v.preload = 'metadata'
@@ -129,23 +129,25 @@ export default function Home() {
       })
       setStatus(`Video is ${Math.round(duration)}s. Step 2/4: Transcribing in 30s chunks...`)
 
-      // Transcribe 30s chunks
       let transcript = ''
       const CHUNK_SEC = 30
       const totalChunks = Math.ceil(duration / CHUNK_SEC)
       for (let i = 0; i < totalChunks; i++) {
         const start = i * CHUNK_SEC
         const chunkName = `chunk${i}.mp3`
-        await ffmpeg.exec(['-ss', String(start), '-t', String(CHUNK_SEC), '-i', 'input.mp4', '-vn', '-ac', '1', '-ar', '16000', chunkName])
+        const code = await ffmpeg.exec(['-ss', String(start), '-t', String(CHUNK_SEC), '-i', 'input.mp4', '-vn', '-ac', '1', '-ar', '16000', chunkName])
+        if (code !== 0) throw new Error(`FFmpeg audio chunk ${i} failed code ${code}`)
         const data = await ffmpeg.readFile(chunkName)
-        const blob = new Blob([data], { type: 'audio/mp3' })
+        // FIXED: proper Blob from Uint8Array buffer
+        const buf = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)
+        const blob = new Blob([buf], { type: 'audio/mp3' })
         setStatus(`Transcribing ${i+1}/${totalChunks} (${start}s)...`)
         const res = await fetch(`${WORKER}/transcribe`, { method: 'POST', body: blob })
         const tData = await res.json()
+        if (tData.error) throw new Error('Whisper: ' + tData.error)
         const text = tData.text || tData.result?.text || ''
         transcript += `\n[${start}s-${start+CHUNK_SEC}s] ${text}`
-        await ffmpeg.deleteFile(chunkName)
-        // Stop after 10 mins for MVP to save time / avoid timeout on phone
+        try { await ffmpeg.deleteFile(chunkName) } catch {}
         if (i >= 19) { transcript += '\n[NOTE: stopped at 10 mins for MVP test]'; break }
       }
       setTranscriptPreview(transcript.slice(0, 500))
@@ -157,7 +159,6 @@ export default function Home() {
         body: JSON.stringify({ transcript })
       })
       const pickData = await pickRes.json()
-      // Llama returns text in .response - extract JSON from it
       let pickText = pickData.response || pickData.result?.response || JSON.stringify(pickData)
       const match = pickText.match(/\{[\s\S]*\}/)
       if (!match) throw new Error('AI did not return clips. Raw: ' + pickText.slice(0, 300))
@@ -166,24 +167,26 @@ export default function Home() {
       if (!clips.length) throw new Error('No clips picked')
       setStatus(`AI picked ${clips.length} clips. Step 4/4: Cutting video...`)
 
-      // Cut clips
       let concatList = ''
       for (let i = 0; i < clips.length; i++) {
         const c = clips[i]
         const out = `cut${i}.mp4`
-        // Re-encode for accurate cuts
-        await ffmpeg.exec(['-ss', String(c.start), '-to', String(c.end), '-i', 'input.mp4', '-c:v', 'libx264', '-preset', 'veryfast', '-c:a', 'aac', out])
+        const code2 = await ffmpeg.exec(['-ss', String(c.start), '-to', String(c.end), '-i', 'input.mp4', '-c:v', 'libx264', '-preset', 'veryfast', '-c:a', 'aac', out])
+        if (code2 !== 0) throw new Error(`FFmpeg cut ${i} failed code ${code2}`)
         concatList += `file '${out}'\n`
         setStatus(`Cut ${i+1}/${clips.length} done`)
       }
-      await ffmpeg.writeFile('concat.txt', concatList)
+      // FIXED: concat.txt must be Uint8Array, not string
+      await ffmpeg.writeFile('concat.txt', new TextEncoder().encode(concatList))
       await ffmpeg.exec(['-f', 'concat', '-safe', '0', '-i', 'concat.txt', '-c', 'copy', 'highlight.mp4'])
       const outData = await ffmpeg.readFile('highlight.mp4')
-      const url = URL.createObjectURL(new Blob([outData], { type: 'video/mp4' }))
+      const outBuf = outData.buffer.slice(outData.byteOffset, outData.byteOffset + outData.byteLength)
+      const url = URL.createObjectURL(new Blob([outBuf], { type: 'video/mp4' }))
       setHighlightUrl(url)
       setStatus(`Done! Highlight ready - ${clips.length} clips. Watch below and download.`)
     } catch (e) {
-      setStatus('Highlight ERROR: ' + e.message)
+      // FIXED: show real error, not "undefined"
+      setStatus('Highlight ERROR: ' + (e?.message || String(e)) + ' | ' + (e?.stack || '').slice(0, 200))
       console.error(e)
     }
   }
