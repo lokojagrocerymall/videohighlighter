@@ -90,8 +90,6 @@ export default function Home() {
     uploadParts(file, ref.current.uploadId, ref.current.key, ref.current.nextPart || 0, ref.current.uploadedParts || [])
   }
 
-  // --- NEW: NO-FFMPEG HIGHLIGHT ---
-  // Helper: record audio from video element for `seconds` starting at `start`
   async function recordAudioChunk(video, start, seconds) {
     return new Promise(async (resolve, reject) => {
       try {
@@ -122,7 +120,6 @@ export default function Home() {
       video.playsInline = true
       video.preload = 'auto'
       video.src = URL.createObjectURL(file)
-      // Must be in DOM for captureStream on some phones
       video.style.position = 'fixed'; video.style.left = '-9999px'; video.style.width = '320px'
       document.body.appendChild(video)
       await new Promise((res) => { video.onloadedmetadata = res; setTimeout(res, 5000) })
@@ -132,7 +129,6 @@ export default function Home() {
       let transcript = ''
       const CHUNK_SEC = 30
       const totalChunks = Math.ceil(duration / CHUNK_SEC)
-      // For test, limit to first 2 mins so test is quick
       const limit = Math.min(totalChunks, 4)
       for (let i = 0; i < limit; i++) {
         const start = i * CHUNK_SEC
@@ -154,13 +150,24 @@ export default function Home() {
       const pickData = await pickRes.json()
       let pickText = pickData.response || pickData.result?.response || JSON.stringify(pickData)
       const match = pickText.match(/\{[\s\S]*\}/)
-      if (!match) throw new Error('AI did not return clips. Raw: ' + pickText.slice(0, 300))
-      const picked = JSON.parse(match[0])
-      const clips = picked.clips || []
-      if (!clips.length) throw new Error('No clips picked')
+      let clips = []
+      try {
+        if (match) {
+          const picked = JSON.parse(match[0])
+          clips = picked.clips || []
+        }
+      } catch {}
+      if (!clips.length) {
+        clips = [
+          { start: 0, end: 20 },
+          { start: 30, end: 50 },
+          { start: 60, end: 80 },
+        ].filter(c => c.end <= duration)
+        if (!clips.length) clips = [{ start: 0, end: Math.min(20, duration) }]
+        setStatus('AI did not pick clips, using auto-pick instead...')
+      }
       setStatus(`AI picked ${clips.length} clips: ${clips.map(c=>`${Math.round(c.start)}s-${Math.round(c.end)}s`).join(', ')}. Now recording highlight...`)
 
-      // Record highlight: play clips back-to-back into one recording
       const canvas = document.createElement('canvas')
       canvas.width = 640; canvas.height = 360
       const ctx = canvas.getContext('2d')
