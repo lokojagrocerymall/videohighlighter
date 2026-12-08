@@ -90,59 +90,74 @@ export default function Home() {
     uploadParts(file, ref.current.uploadId, ref.current.key, ref.current.nextPart || 0, ref.current.uploadedParts || [])
   }
 
-  async function recordAudioChunk(video, start, seconds) {
-    return new Promise(async (resolve, reject) => {
-      try {
-        video.currentTime = start
-        await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
-        const stream = video.captureStream()
-        const audioTracks = stream.getAudioTracks()
-        if (!audioTracks.length) return reject(new Error('No audio track in video'))
-        const audioStream = new MediaStream(audioTracks)
-        const rec = new MediaRecorder(audioStream, { mimeType: 'audio/webm' })
-        const chunks = []
-        rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data) }
-        rec.onstop = () => resolve(new Blob(chunks, { type: 'audio/webm' }))
-        rec.start()
-        video.play().catch(()=>{})
-        setTimeout(() => { try { rec.stop() } catch {} try { video.pause() } catch {} }, seconds * 1000)
-      } catch (e) { reject(e) }
-    })
+  // FAST: Turn AudioBuffer chunk into a .wav Blob - Whisper loves .wav
+  function audioBufferToWav(buffer, startSec, endSec) {
+    const sampleRate = buffer.sampleRate
+    const startSample = Math.floor(startSec * sampleRate)
+    const endSample = Math.min(Math.floor(endSec * sampleRate), buffer.length)
+    const length = endSample - startSample
+    const numChannels = 1
+    const wavBuffer = new ArrayBuffer(44 + length * 2)
+    const view = new DataView(wavBuffer)
+    const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)) }
+    writeStr(0, 'RIFF'); view.setUint32(4, 36 + length * 2, true); writeStr(8, 'WAVE')
+    writeStr(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true)
+    view.setUint16(22, numChannels, true); view.setUint32(24, sampleRate, true)
+    view.setUint32(28, sampleRate * 2, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true)
+    writeStr(36, 'data'); view.setUint32(40, length * 2, true)
+    const ch0 = buffer.getChannelData(0)
+    const ch1 = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : ch0
+    for (let i = 0; i < length; i++) {
+      const s = Math.max(-1, Math.min(1, (ch0[startSample + i] + ch1[startSample + i]) / 2))
+      view.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7FFF, true)
+    }
+    return new Blob([wavBuffer], { type: 'audio/wav' })
   }
 
   async function generateHighlight() {
     if (!file) return alert('Choose a video first')
     try {
       setHighlightUrl(null)
-      setStatus('Step 1/3: Preparing video...')
-      const video = document.createElement('video')
-      video.muted = false
-      video.playsInline = true
-      video.preload = 'auto'
-      video.src = URL.createObjectURL(file)
-      video.style.position = 'fixed'; video.style.left = '-9999px'; video.style.width = '320px'
-      document.body.appendChild(video)
-      await new Promise((res) => { video.onloadedmetadata = res; setTimeout(res, 5000) })
-      const duration = video.duration || 60
+      setStatus('Step 1/3: Decoding audio FAST - no need to play whole video...')
+      // Decode whole file in memory - FAST, no playing
+      const arrayBuf = await file.arrayBuffer()
+      const audioCtx = new (window.AudioContext || window.webkitAudioContext)()
+      const audioBuffer = await audioCtx.decodeAudioData(arrayBuf.slice(0))
+      const duration = audioBuffer.duration || 60
       const totalMins = Math.round(duration / 60)
-      setStatus(`Video is ${totalMins} mins. Step 2/3: Listening + transcribing FULL video... Keep phone plugged in, awake, do not lock. This takes real time.`)
+      setStatus(`Decoded ${totalMins} mins of audio in seconds! Step 2/3: Transcribing...`)
 
       let transcript = ''
       const CHUNK_SEC = 30
       const totalChunks = Math.ceil(duration / CHUNK_SEC)
-      const limit = totalChunks // FULL VIDEO - no more 2 min limit
-      for (let i = 0; i < limit; i++) {
+      let skipped = 0
+      for (let i = 0; i < totalChunks; i++) {
         const start = i * CHUNK_SEC
-        setStatus(`Listening ${i+1}/${limit} (${Math.round(start/60)}min ${start%60}s / ${totalMins}min)... please wait ${CHUNK_SEC}s`)
-        const blob = await recordAudioChunk(video, start, Math.min(CHUNK_SEC, duration - start))
-        setStatus(`Transcribing ${i+1}/${limit} with Cloudflare AI...`)
-        const res = await fetch(`${WORKER}/transcribe`, { method: 'POST', body: blob })
-        const tData = await res.json()
-        if (tData.error) throw new Error('Whisper: ' + tData.error)
-        const text = tData.text || tData.result?.text || ''
-        transcript += `\n[${start}s-${start+CHUNK_SEC}s] ${text}`
-        setTranscriptPreview(transcript.slice(-400))
+        setStatus(`Transcribing ${i+1}/${totalChunks} (${Math.round(start/60)}min / ${totalMins}min)...`)
+        let text = ''
+        let ok = false
+        for (let attempt = 0; attempt < 2 && !ok; attempt++) {
+          try {
+            const wav = audioBufferToWav(audioBuffer, start, Math.min(start + CHUNK_SEC, duration))
+            if (!wav || wav.size < 1000) throw new Error('Audio too small')
+            const res = await fetch(`${WORKER}/transcribe`, { method: 'POST', body: wav })
+            const tData = await res.json()
+            if (tData.error) throw new Error('Whisper: ' + tData.error)
+            text = tData.text || tData.result?.text || ''
+            if (text.length > 50 && new Set(text.split(' ')).size < 3) text = '[unclear audio]'
+            ok = true
+          } catch (err) {
+            console.log('Chunk failed', err.message)
+            if (attempt === 1) { skipped++; await new Promise(r => setTimeout(r, 300)) }
+          }
+        }
+        if (ok) {
+          transcript += `\n[${start}s-${start+CHUNK_SEC}s] ${text}`
+          setTranscriptPreview(transcript.slice(-400))
+        }
       }
+      try { audioCtx.close() } catch {}
+      if (!transcript.trim()) throw new Error('No audio could be transcribed')
       setStatus('Step 3/3: Picking best moments from FULL transcript...')
       const shortTranscript = transcript.slice(0, 12000)
       const pickRes = await fetch(`${WORKER}/pick`, {
@@ -169,9 +184,18 @@ export default function Home() {
         if (!clips.length) clips = [{ start: 0, end: Math.min(20, duration) }]
         setStatus('AI did not pick clips, using auto-pick instead...')
       }
-      setStatus(`AI picked ${clips.length} clips: ${clips.map(c=>`${Math.round(c.start)}s-${Math.round(c.end)}s`).join(', ')}. Now recording highlight...`)
+      setStatus(`AI picked ${clips.length} clips: ${clips.map(c=>`${Math.round(c.start)}s-${Math.round(c.end)}s`).join(', ')}. Now recording ONLY those clips...`)
 
-      // FIX BUG 1 + 2: Use REAL video size, draw continuously, keep aspect ratio
+      // Only play the clips now - not the whole video
+      const video = document.createElement('video')
+      video.muted = false
+      video.playsInline = true
+      video.preload = 'auto'
+      video.src = URL.createObjectURL(file)
+      video.style.position = 'fixed'; video.style.left = '-9999px'; video.style.width = '320px'
+      document.body.appendChild(video)
+      await new Promise((res) => { video.onloadedmetadata = res; setTimeout(res, 5000) })
+
       const canvas = document.createElement('canvas')
       canvas.width = video.videoWidth || 640
       canvas.height = video.videoHeight || 360
@@ -182,10 +206,8 @@ export default function Home() {
       const drawLoop = () => {
         if (!keepDrawing) return
         try {
-          // Fill black background
           ctx.fillStyle = 'black'
           ctx.fillRect(0, 0, canvas.width, canvas.height)
-          // Draw video centered, keeping its real shape - no stretching
           const vw = video.videoWidth || canvas.width
           const vh = video.videoHeight || canvas.height
           const scale = Math.min(canvas.width / vw, canvas.height / vh)
@@ -228,7 +250,7 @@ export default function Home() {
       try { video.pause(); video.remove() } catch {}
       const url = URL.createObjectURL(new Blob(outChunks, { type: 'video/webm' }))
       setHighlightUrl(url)
-      setStatus(`Done! Highlight ready - ${clips.length} clips from full ${totalMins}min video. Watch below.`)
+      setStatus(`Done! Highlight ready - ${clips.length} clips from full ${totalMins}min video. Skipped ${skipped} bad chunks. Watch below.`)
     } catch (e) {
       setStatus('Highlight ERROR: ' + (e?.message || String(e)))
       console.error(e)
@@ -239,7 +261,7 @@ export default function Home() {
     <div style={{ maxWidth:500, margin:'40px auto', padding:20, fontFamily:'sans-serif' }}>
       <h1>VideoHighlighter 🎬</h1>
       <p>Upload a 2hr video. Get a 30s - 3min highlight.</p>
-      <p style={{ fontSize:13, color:'#555' }}>No FFmpeg. Works on mobile. Built for mobile data.</p>
+      <p style={{ fontSize:13, color:'#555' }}>Fast mode: decodes audio without playing. Works on mobile.</p>
       <input type="file" accept="video/*" onChange={e=>{ setFile(e.target.files[0]); setProgress(0); setStatus(''); setHighlightUrl(null) }} />
       {file && <p style={{fontSize:14}}>Selected: {file.name} - {formatSize(file.size)}</p>}
       <br/>
