@@ -7,6 +7,8 @@ export default function Home() {
   const [status, setStatus] = useState('')
   const [progress, setProgress] = useState(0)
   const [highlight, setHighlight] = useState(null)
+  const [highlightUrl, setHighlightUrl] = useState(null)
+  const [transcriptPreview, setTranscriptPreview] = useState('')
   const ref = useRef({ paused: false, uploadedParts: [], uploadId: '', key: '', nextPart: 0 })
 
   function formatSize(b) {
@@ -99,21 +101,119 @@ export default function Home() {
     uploadParts(file, ref.current.uploadId, ref.current.key, ref.current.nextPart || 0, ref.current.uploadedParts || [])
   }
 
+  // --- NEW: GENERATE HIGHLIGHT ---
+  async function generateHighlight() {
+    if (!file) return alert('Choose a video first')
+    try {
+      setHighlightUrl(null)
+      setStatus('Step 1/4: Loading video editor...')
+      const { FFmpeg } = await import('@ffmpeg/ffmpeg')
+      const { fetchFile, toBlobURL } = await import('@ffmpeg/util')
+      const ffmpeg = new FFmpeg()
+      ffmpeg.on('log', ({ message }) => console.log(message))
+      const base = 'https://unpkg.com/@ffmpeg/core@0.12.6/dist/esm'
+      await ffmpeg.load({
+        coreURL: await toBlobURL(`${base}/ffmpeg-core.js`, 'text/javascript'),
+        wasmURL: await toBlobURL(`${base}/ffmpeg-core.wasm`, 'application/wasm'),
+      })
+
+      await ffmpeg.writeFile('input.mp4', await fetchFile(file))
+
+      // Get duration from video element
+      const duration = await new Promise((resolve) => {
+        const v = document.createElement('video')
+        v.preload = 'metadata'
+        v.onloadedmetadata = () => resolve(v.duration)
+        v.onerror = () => resolve(120)
+        v.src = URL.createObjectURL(file)
+      })
+      setStatus(`Video is ${Math.round(duration)}s. Step 2/4: Transcribing in 30s chunks...`)
+
+      // Transcribe 30s chunks
+      let transcript = ''
+      const CHUNK_SEC = 30
+      const totalChunks = Math.ceil(duration / CHUNK_SEC)
+      for (let i = 0; i < totalChunks; i++) {
+        const start = i * CHUNK_SEC
+        const chunkName = `chunk${i}.mp3`
+        await ffmpeg.exec(['-ss', String(start), '-t', String(CHUNK_SEC), '-i', 'input.mp4', '-vn', '-ac', '1', '-ar', '16000', chunkName])
+        const data = await ffmpeg.readFile(chunkName)
+        const blob = new Blob([data], { type: 'audio/mp3' })
+        setStatus(`Transcribing ${i+1}/${totalChunks} (${start}s)...`)
+        const res = await fetch(`${WORKER}/transcribe`, { method: 'POST', body: blob })
+        const tData = await res.json()
+        const text = tData.text || tData.result?.text || ''
+        transcript += `\n[${start}s-${start+CHUNK_SEC}s] ${text}`
+        await ffmpeg.deleteFile(chunkName)
+        // Stop after 10 mins for MVP to save time / avoid timeout on phone
+        if (i >= 19) { transcript += '\n[NOTE: stopped at 10 mins for MVP test]'; break }
+      }
+      setTranscriptPreview(transcript.slice(0, 500))
+      setStatus('Step 3/4: Picking best moments with AI...')
+
+      const pickRes = await fetch(`${WORKER}/pick`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ transcript })
+      })
+      const pickData = await pickRes.json()
+      // Llama returns text in .response - extract JSON from it
+      let pickText = pickData.response || pickData.result?.response || JSON.stringify(pickData)
+      const match = pickText.match(/\{[\s\S]*\}/)
+      if (!match) throw new Error('AI did not return clips. Raw: ' + pickText.slice(0, 300))
+      const picked = JSON.parse(match[0])
+      const clips = picked.clips || []
+      if (!clips.length) throw new Error('No clips picked')
+      setStatus(`AI picked ${clips.length} clips. Step 4/4: Cutting video...`)
+
+      // Cut clips
+      let concatList = ''
+      for (let i = 0; i < clips.length; i++) {
+        const c = clips[i]
+        const out = `cut${i}.mp4`
+        // Re-encode for accurate cuts
+        await ffmpeg.exec(['-ss', String(c.start), '-to', String(c.end), '-i', 'input.mp4', '-c:v', 'libx264', '-preset', 'veryfast', '-c:a', 'aac', out])
+        concatList += `file '${out}'\n`
+        setStatus(`Cut ${i+1}/${clips.length} done`)
+      }
+      await ffmpeg.writeFile('concat.txt', concatList)
+      await ffmpeg.exec(['-f', 'concat', '-safe', '0', '-i', 'concat.txt', '-c', 'copy', 'highlight.mp4'])
+      const outData = await ffmpeg.readFile('highlight.mp4')
+      const url = URL.createObjectURL(new Blob([outData], { type: 'video/mp4' }))
+      setHighlightUrl(url)
+      setStatus(`Done! Highlight ready - ${clips.length} clips. Watch below and download.`)
+    } catch (e) {
+      setStatus('Highlight ERROR: ' + e.message)
+      console.error(e)
+    }
+  }
+
   return (
     <div style={{ maxWidth:500, margin:'40px auto', padding:20, fontFamily:'sans-serif' }}>
       <h1>VideoHighlighter 🎬</h1>
       <p>Upload a 2hr video. Get a 30s - 3min highlight.</p>
       <p style={{ fontSize:13, color:'#555' }}>R2 - No 100MB limit. 5MB chunks via Cloudflare Worker. Pause / Resume works. Built for mobile data.</p>
-      <input type="file" accept="video/*" onChange={e=>{ setFile(e.target.files[0]); setProgress(0); setStatus('') }} />
+      <input type="file" accept="video/*" onChange={e=>{ setFile(e.target.files[0]); setProgress(0); setStatus(''); setHighlightUrl(null) }} />
       {file && <p style={{fontSize:14}}>Selected: {file.name} - {formatSize(file.size)}</p>}
       <br/>
       <button onClick={handleUpload} style={{ padding:'12px 20px', background:'black', color:'white', borderRadius:8, border:'none', marginRight:8 }}>Upload & Get Highlight</button>
       <button onClick={handlePause} style={{ padding:'12px 16px', background:'#eee', borderRadius:8, border:'none', marginRight:8 }}>Pause</button>
       <button onClick={handleResume} style={{ padding:'12px 16px', background:'#0a7', color:'white', borderRadius:8, border:'none' }}>Resume</button>
+      <br/><br/>
+      <button onClick={generateHighlight} style={{ padding:'14px 20px', background:'#6a0dad', color:'white', borderRadius:8, border:'none', width:'100%', fontSize:16, fontWeight:'bold' }}>Generate Highlight ✨</button>
       <p>{status}</p>
+      {transcriptPreview && <p style={{fontSize:12, background:'#f5f5f5', padding:10, borderRadius:8}}>Transcript preview: {transcriptPreview}...</p>}
       {progress>0 && <div style={{background:'#eee', height:12, borderRadius:6}}><div style={{width:`${progress}%`, background:'black', height:12, borderRadius:6}} /></div>}
       {progress>0 && <p>{progress}% uploaded</p>}
       {highlight && <p style={{fontSize:13, color:'green'}}>Saved in R2 as: {highlight}</p>}
+      {highlightUrl && (
+        <div style={{marginTop:20}}>
+          <h3>Your Highlight:</h3>
+          <video src={highlightUrl} controls style={{width:'100%', borderRadius:10}} />
+          <br/>
+          <a href={highlightUrl} download="highlight.mp4" style={{display:'inline-block', marginTop:10, padding:'12px 20px', background:'black', color:'white', borderRadius:8, textDecoration:'none'}}>Download Highlight ⬇️</a>
+        </div>
+      )}
     </div>
   )
 }
