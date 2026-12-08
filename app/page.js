@@ -90,19 +90,17 @@ export default function Home() {
     uploadParts(file, ref.current.uploadId, ref.current.key, ref.current.nextPart || 0, ref.current.uploadedParts || [])
   }
 
-  // FAST: Turn AudioBuffer chunk into a .wav Blob - Whisper loves .wav
   function audioBufferToWav(buffer, startSec, endSec) {
     const sampleRate = buffer.sampleRate
     const startSample = Math.floor(startSec * sampleRate)
     const endSample = Math.min(Math.floor(endSec * sampleRate), buffer.length)
     const length = endSample - startSample
-    const numChannels = 1
     const wavBuffer = new ArrayBuffer(44 + length * 2)
     const view = new DataView(wavBuffer)
     const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)) }
     writeStr(0, 'RIFF'); view.setUint32(4, 36 + length * 2, true); writeStr(8, 'WAVE')
     writeStr(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true)
-    view.setUint16(22, numChannels, true); view.setUint32(24, sampleRate, true)
+    view.setUint16(22, 1, true); view.setUint32(24, sampleRate, true)
     view.setUint32(28, sampleRate * 2, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true)
     writeStr(36, 'data'); view.setUint32(40, length * 2, true)
     const ch0 = buffer.getChannelData(0)
@@ -119,13 +117,12 @@ export default function Home() {
     try {
       setHighlightUrl(null)
       setStatus('Step 1/3: Decoding audio FAST - no need to play whole video...')
-      // Decode whole file in memory - FAST, no playing
       const arrayBuf = await file.arrayBuffer()
       const audioCtx = new (window.AudioContext || window.webkitAudioContext)()
       const audioBuffer = await audioCtx.decodeAudioData(arrayBuf.slice(0))
       const duration = audioBuffer.duration || 60
       const totalMins = Math.round(duration / 60)
-      setStatus(`Decoded ${totalMins} mins of audio in seconds! Step 2/3: Transcribing...`)
+      setStatus(`Decoded ${totalMins} mins of audio! Step 2/3: Transcribing...`)
 
       let transcript = ''
       const CHUNK_SEC = 30
@@ -158,7 +155,7 @@ export default function Home() {
       }
       try { audioCtx.close() } catch {}
       if (!transcript.trim()) throw new Error('No audio could be transcribed')
-      setStatus('Step 3/3: Picking best moments from FULL transcript...')
+      setStatus('Step 3/3: Picking best moments...')
       const shortTranscript = transcript.slice(0, 12000)
       const pickRes = await fetch(`${WORKER}/pick`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -182,17 +179,17 @@ export default function Home() {
           { start: third * 2, end: third * 2 + 20 },
         ].filter(c => c.end <= duration)
         if (!clips.length) clips = [{ start: 0, end: Math.min(20, duration) }]
-        setStatus('AI did not pick clips, using auto-pick instead...')
       }
-      setStatus(`AI picked ${clips.length} clips: ${clips.map(c=>`${Math.round(c.start)}s-${Math.round(c.end)}s`).join(', ')}. Now recording ONLY those clips...`)
+      setStatus(`AI picked ${clips.length} clips. Tap PLAY on the small video if asked, then recording will start...`)
 
-      // Only play the clips now - not the whole video
       const video = document.createElement('video')
       video.muted = false
       video.playsInline = true
       video.preload = 'auto'
+      video.controls = true
       video.src = URL.createObjectURL(file)
-      video.style.position = 'fixed'; video.style.left = '-9999px'; video.style.width = '320px'
+      // VISIBLE this time - hidden videos get paused by the phone
+      video.style.position = 'fixed'; video.style.left = '10px'; video.style.bottom = '10px'; video.style.width = '200px'; video.style.zIndex = '9999'; video.style.background = 'black'
       document.body.appendChild(video)
       await new Promise((res) => { video.onloadedmetadata = res; setTimeout(res, 5000) })
 
@@ -228,17 +225,27 @@ export default function Home() {
       rec.ondataavailable = e => { if (e.data.size) outChunks.push(e.data) }
       const stopped = new Promise(r => rec.onstop = r)
       rec.start(1000)
-      video.muted = false
 
       for (let i = 0; i < clips.length; i++) {
         const c = clips[i]
-        setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)...`)
+        const clipLen = c.end - c.start
+        setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)... If video is paused, tap PLAY on the small video at bottom-left.`)
         video.currentTime = c.start
-        await new Promise(r => { video.onseeked = r; setTimeout(r, 600) })
-        await video.play().catch(()=>{})
+        await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
+        // Try with sound, if blocked fall back to muted then unmute
+        video.muted = false
+        try { await video.play() } catch {
+          video.muted = true
+          try { await video.play() } catch {}
+          setTimeout(() => { video.muted = false }, 500)
+        }
+        // Wait for clip, but NEVER wait forever - max clipLen + 8s
         await new Promise(r => {
+          const startedAt = Date.now()
+          const maxWait = (clipLen + 8) * 1000
           const check = () => {
             if (video.currentTime >= c.end || video.ended) { video.pause(); r() }
+            else if (Date.now() - startedAt > maxWait) { video.pause(); r() }
             else setTimeout(check, 200)
           }
           check()
