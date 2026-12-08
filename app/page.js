@@ -116,13 +116,22 @@ export default function Home() {
     if (!file) return alert('Choose a video first')
     try {
       setHighlightUrl(null)
-      setStatus('Step 1/3: Decoding audio FAST - no need to play whole video...')
-      const arrayBuf = await file.arrayBuffer()
+      setStatus('Step 1/3: Copying file into memory so phone cannot lock it...')
+      // FIX: Read file ONCE now, keep our own copy. Never ask phone again.
+      let fileCopy
+      try {
+        const buf = await file.arrayBuffer()
+        fileCopy = new Blob([buf], { type: file.type || 'video/mp4' })
+      } catch (e) {
+        throw new Error('Phone lost the file. Please tap Choose File again and retry right away. ' + e.message)
+      }
+      setStatus('Step 1/3: Decoding audio FAST...')
+      const arrayBuf = await fileCopy.arrayBuffer()
       const audioCtx = new (window.AudioContext || window.webkitAudioContext)()
       const audioBuffer = await audioCtx.decodeAudioData(arrayBuf.slice(0))
       const duration = audioBuffer.duration || 60
       const totalMins = Math.round(duration / 60)
-      setStatus(`Decoded ${totalMins} mins of audio! Step 2/3: Transcribing...`)
+      setStatus(`Decoded ${totalMins} mins! Step 2/3: Transcribing...`)
 
       let transcript = ''
       const CHUNK_SEC = 30
@@ -180,15 +189,14 @@ export default function Home() {
         ].filter(c => c.end <= duration)
         if (!clips.length) clips = [{ start: 0, end: Math.min(20, duration) }]
       }
-      setStatus(`AI picked ${clips.length} clips. Tap PLAY on the small video if asked, then recording will start...`)
+      setStatus(`AI picked ${clips.length} clips. Recording...`)
 
       const video = document.createElement('video')
       video.muted = false
       video.playsInline = true
       video.preload = 'auto'
       video.controls = true
-      video.src = URL.createObjectURL(file)
-      // VISIBLE this time - hidden videos get paused by the phone
+      video.src = URL.createObjectURL(fileCopy)
       video.style.position = 'fixed'; video.style.left = '10px'; video.style.bottom = '10px'; video.style.width = '200px'; video.style.zIndex = '9999'; video.style.background = 'black'
       document.body.appendChild(video)
       await new Promise((res) => { video.onloadedmetadata = res; setTimeout(res, 5000) })
@@ -232,14 +240,12 @@ export default function Home() {
         setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)... If video is paused, tap PLAY on the small video at bottom-left.`)
         video.currentTime = c.start
         await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
-        // Try with sound, if blocked fall back to muted then unmute
         video.muted = false
         try { await video.play() } catch {
           video.muted = true
           try { await video.play() } catch {}
           setTimeout(() => { video.muted = false }, 500)
         }
-        // Wait for clip, but NEVER wait forever - max clipLen + 8s
         await new Promise(r => {
           const startedAt = Date.now()
           const maxWait = (clipLen + 8) * 1000
