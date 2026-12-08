@@ -205,26 +205,41 @@ export default function Home() {
       const outChunks = []
       rec.ondataavailable = e => { if (e.data.size) outChunks.push(e.data) }
       const stopped = new Promise(r => rec.onstop = r)
-      rec.start(1000)
+
+      // FIX SYNC: Start recorder BEFORE playing, never pause between clips.
+      // Seeking while playing keeps audio + video timestamps continuous.
+      video.muted = false
+      video.currentTime = clips[0].start
+      await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
+      try { await video.play() } catch {
+        video.muted = true
+        try { await video.play() } catch {}
+        setTimeout(() => { video.muted = false }, 500)
+      }
+      // Small delay so first frame is in the recorder before we start counting
+      await new Promise(r => setTimeout(r, 300))
+      rec.start(250)
 
       for (let i = 0; i < clips.length; i++) {
         const c = clips[i]
         const clipLen = c.end - c.start
-        setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)... If video is paused, tap PLAY on the small video at bottom-left.`)
-        video.currentTime = c.start
-        await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
-        video.muted = false
-        try { await video.play() } catch {
-          video.muted = true
-          try { await video.play() } catch {}
-          setTimeout(() => { video.muted = false }, 500)
+        if (i > 0) {
+          setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)... Jumping to next clip, no pause.`)
+          // Jump while STILL playing - no pause, no gap
+          video.currentTime = c.start
+          await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
+          if (video.paused) {
+            try { await video.play() } catch {}
+          }
+        } else {
+          setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)...`)
         }
         await new Promise(r => {
           const startedAt = Date.now()
           const maxWait = (clipLen + 8) * 1000
           const check = () => {
-            if (video.currentTime >= c.end || video.ended) { video.pause(); r() }
-            else if (Date.now() - startedAt > maxWait) { video.pause(); r() }
+            if (video.currentTime >= c.end || video.ended) { r() }
+            else if (Date.now() - startedAt > maxWait) { r() }
             else setTimeout(check, 200)
           }
           check()
