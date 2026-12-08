@@ -117,7 +117,6 @@ export default function Home() {
     try {
       setHighlightUrl(null)
       setStatus('Step 1/3: Copying file into memory so phone cannot lock it...')
-      // FIX: Read file ONCE now, keep our own copy. Never ask phone again.
       let fileCopy
       try {
         const buf = await file.arrayBuffer()
@@ -189,7 +188,7 @@ export default function Home() {
         ].filter(c => c.end <= duration)
         if (!clips.length) clips = [{ start: 0, end: Math.min(20, duration) }]
       }
-      setStatus(`AI picked ${clips.length} clips. Recording...`)
+      setStatus(`AI picked ${clips.length} clips. Recording in sync...`)
 
       const video = document.createElement('video')
       video.muted = false
@@ -201,34 +200,8 @@ export default function Home() {
       document.body.appendChild(video)
       await new Promise((res) => { video.onloadedmetadata = res; setTimeout(res, 5000) })
 
-      const canvas = document.createElement('canvas')
-      canvas.width = video.videoWidth || 640
-      canvas.height = video.videoHeight || 360
-      const ctx = canvas.getContext('2d')
-      ctx.fillStyle = 'black'
-      ctx.fillRect(0, 0, canvas.width, canvas.height)
-      let keepDrawing = true
-      const drawLoop = () => {
-        if (!keepDrawing) return
-        try {
-          ctx.fillStyle = 'black'
-          ctx.fillRect(0, 0, canvas.width, canvas.height)
-          const vw = video.videoWidth || canvas.width
-          const vh = video.videoHeight || canvas.height
-          const scale = Math.min(canvas.width / vw, canvas.height / vh)
-          const dw = vw * scale
-          const dh = vh * scale
-          const dx = (canvas.width - dw) / 2
-          const dy = (canvas.height - dh) / 2
-          if (video.readyState >= 2) ctx.drawImage(video, dx, dy, dw, dh)
-        } catch {}
-        requestAnimationFrame(drawLoop)
-      }
-      drawLoop()
-      const canvasStream = canvas.captureStream(30)
-      const audioTracks = video.captureStream().getAudioTracks()
-      const mixed = new MediaStream([...canvasStream.getVideoTracks(), ...audioTracks])
-      const rec = new MediaRecorder(mixed, { mimeType: 'video/webm', videoBitsPerSecond: 2500000 })
+      const stream = video.captureStream()
+      const rec = new MediaRecorder(stream, { mimeType: 'video/webm', videoBitsPerSecond: 2500000 })
       const outChunks = []
       rec.ondataavailable = e => { if (e.data.size) outChunks.push(e.data) }
       const stopped = new Promise(r => rec.onstop = r)
@@ -257,7 +230,6 @@ export default function Home() {
           check()
         })
       }
-      keepDrawing = false
       rec.stop()
       await stopped
       try { video.pause(); video.remove() } catch {}
