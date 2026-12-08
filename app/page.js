@@ -101,21 +101,19 @@ export default function Home() {
     uploadParts(file, ref.current.uploadId, ref.current.key, ref.current.nextPart || 0, ref.current.uploadedParts || [])
   }
 
-  // --- NEW: GENERATE HIGHLIGHT ---
   async function generateHighlight() {
     if (!file) return alert('Choose a video first')
     try {
       setHighlightUrl(null)
       setStatus('Step 1/4: Loading video editor...')
       const { FFmpeg } = await import('@ffmpeg/ffmpeg')
-      const { fetchFile, toBlobURL } = await import('@ffmpeg/util')
+      const { fetchFile } = await import('@ffmpeg/util')
       const ffmpeg = new FFmpeg()
       ffmpeg.on('log', ({ message }) => console.log(message))
-      // FIXED: jsDelivr instead of unpkg
       const base = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/esm'
       await ffmpeg.load({
-        coreURL: await toBlobURL(`${base}/ffmpeg-core.js`, 'text/javascript'),
-        wasmURL: await toBlobURL(`${base}/ffmpeg-core.wasm`, 'application/wasm'),
+        coreURL: `${base}/ffmpeg-core.js`,
+        wasmURL: `${base}/ffmpeg-core.wasm`,
       })
 
       await ffmpeg.writeFile('input.mp4', await fetchFile(file))
@@ -138,7 +136,6 @@ export default function Home() {
         const code = await ffmpeg.exec(['-ss', String(start), '-t', String(CHUNK_SEC), '-i', 'input.mp4', '-vn', '-ac', '1', '-ar', '16000', chunkName])
         if (code !== 0) throw new Error(`FFmpeg audio chunk ${i} failed code ${code}`)
         const data = await ffmpeg.readFile(chunkName)
-        // FIXED: proper Blob from Uint8Array buffer
         const buf = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)
         const blob = new Blob([buf], { type: 'audio/mp3' })
         setStatus(`Transcribing ${i+1}/${totalChunks} (${start}s)...`)
@@ -176,7 +173,6 @@ export default function Home() {
         concatList += `file '${out}'\n`
         setStatus(`Cut ${i+1}/${clips.length} done`)
       }
-      // FIXED: concat.txt must be Uint8Array, not string
       await ffmpeg.writeFile('concat.txt', new TextEncoder().encode(concatList))
       await ffmpeg.exec(['-f', 'concat', '-safe', '0', '-i', 'concat.txt', '-c', 'copy', 'highlight.mp4'])
       const outData = await ffmpeg.readFile('highlight.mp4')
@@ -185,7 +181,6 @@ export default function Home() {
       setHighlightUrl(url)
       setStatus(`Done! Highlight ready - ${clips.length} clips. Watch below and download.`)
     } catch (e) {
-      // FIXED: show real error, not "undefined"
       setStatus('Highlight ERROR: ' + (e?.message || String(e)) + ' | ' + (e?.stack || '').slice(0, 200))
       console.error(e)
     }
