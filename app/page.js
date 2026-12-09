@@ -190,9 +190,9 @@ export default function Home() {
       }
       setStatus(`AI picked ${clips.length} clips. Loading FFmpeg (one-time, ~30s)...`)
 
-      // --- FFmpeg CUT MODE: no re-recording, perfect sync, outputs .mp4 ---
-      const { FFmpeg } = await import('https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.15/+esm')
-      const { fetchFile } = await import('https://cdn.jsdelivr.net/npm/@ffmpeg/util@0.12.2/+esm')
+      // --- FFmpeg CUT MODE: webpackIgnore so Vercel build does NOT try to bundle the CDN URL ---
+      const { FFmpeg } = await import(/* webpackIgnore: true */ 'https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.15/+esm')
+      const { fetchFile } = await import(/* webpackIgnore: true */ 'https://cdn.jsdelivr.net/npm/@ffmpeg/util@0.12.2/+esm')
       const ffmpeg = new FFmpeg()
       ffmpeg.on('log', ({ message }) => console.log(message))
       await ffmpeg.load({
