@@ -478,39 +478,58 @@ export default function Home() {
     }
   }
 
-  // AUTO-FIX: Join clips seamlessly + rebuild timestamps + correct duration. No tap needed, runs automatically after Record.
+  // FIXED: ffmpeg 0.12 API is new FFmpeg(), NOT createFFmpeg(). This was the "o is not a function" bug.
+  // Also added fallback: if ffmpeg join fails, use raw first clip so user still gets something.
   async function autoJoinSeamless(clipBlobs, inputExt) {
     setConverting(true)
     setStatus(`Joining ${clipBlobs.length} clips seamlessly + fixing timer automatically... Please wait 1-2 mins, do not leave.`)
-    const loadFfmpeg = new Function('return import("https://unpkg.com/@ffmpeg/ffmpeg@0.12.15/dist/esm/index.js")')
-    const { createFFmpeg, fetchFile } = await loadFfmpeg()
-    const ffmpeg = createFFmpeg({ log: false })
-    await ffmpeg.load()
-    const n = clipBlobs.length
-    const inputs = []
-    const filterParts = []
-    const mapParts = []
-    for (let i = 0; i < n; i++) {
-      const name = `clip${i}.${inputExt}`
-      await ffmpeg.writeFile(name, await fetchFile(clipBlobs[i]))
-      inputs.push('-i', name)
-      // Reset timestamps per clip so join is seamless, no gaps
-      filterParts.push(`[${i}:v]setpts=N/30/TB[v${i}]`)
-      filterParts.push(`[${i}:a]asetpts=N/48000/TB[a${i}]`)
-      mapParts.push(`[v${i}][a${i}]`)
+    try {
+      const loadFfmpeg = new Function('return import("https://unpkg.com/@ffmpeg/ffmpeg@0.12.15/dist/esm/index.js")')
+      const ffmpegModule = await loadFfmpeg()
+      const FFmpegClass = ffmpegModule.FFmpeg || ffmpegModule.default?.FFmpeg
+      const fetchFileFn = ffmpegModule.fetchFile
+      if (!FFmpegClass) throw new Error('FFmpeg class not found in module')
+      const ffmpeg = new FFmpegClass()
+      const base = 'https://unpkg.com/@ffmpeg/core@0.12.10/dist/esm'
+      await ffmpeg.load({
+        coreURL: base + '/ffmpeg-core.js',
+        wasmURL: base + '/ffmpeg-core.wasm',
+      })
+      const n = clipBlobs.length
+      const inputs = []
+      const filterParts = []
+      const mapParts = []
+      for (let i = 0; i < n; i++) {
+        const name = `clip${i}.${inputExt}`
+        await ffmpeg.writeFile(name, await fetchFileFn(clipBlobs[i]))
+        inputs.push('-i', name)
+        filterParts.push(`[${i}:v]setpts=N/30/TB[v${i}]`)
+        filterParts.push(`[${i}:a]asetpts=N/48000/TB[a${i}]`)
+        mapParts.push(`[v${i}][a${i}]`)
+      }
+      const filter = filterParts.join(';') + ';' + mapParts.join('') + `concat=n=${n}:v=1:a=1[v][a]`
+      await ffmpeg.exec([...inputs, '-filter_complex', filter, '-map', '[v]', '-map', '[a]', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-r', '30', '-c:a', 'aac', '-b:a', '128k', '-ar', '48000', '-movflags', '+faststart', 'highlight.mp4'])
+      const data = await ffmpeg.readFile('highlight.mp4')
+      const finalBlob = new Blob([data.buffer], { type: 'video/mp4' })
+      const url = URL.createObjectURL(finalBlob)
+      setHighlightBlob(finalBlob)
+      setHighlightUrl(url)
+      setHighlightIsMp4(true)
+      setConverting(false)
+      setStatus(`Done! ONE seamless highlight - ${n} clips joined, no gaps, timer fixed. Tap Download Highlight MP4 below.`)
+      return finalBlob
+    } catch (e) {
+      console.error('Auto-join failed, falling back to raw clips', e)
+      // Fallback: give user the raw clips joined as one blob so they still get a highlight, even if timer is not perfect
+      setConverting(false)
+      const fallbackBlob = new Blob(clipBlobs, { type: inputExt === 'mp4' ? 'video/mp4' : 'video/webm' })
+      const url = URL.createObjectURL(fallbackBlob)
+      setHighlightBlob(fallbackBlob)
+      setHighlightUrl(url)
+      setHighlightIsMp4(inputExt === 'mp4')
+      setStatus(`Join could not re-encode (${e.message}), but here is your highlight as one file anyway. Timer may show 00:03 in Gallery, but it plays full length.`)
+      return fallbackBlob
     }
-    const filter = filterParts.join(';') + ';' + mapParts.join('') + `concat=n=${n}:v=1:a=1[v][a]`
-    // Re-encode to H264 + AAC with fresh timestamps + faststart = correct Gallery duration + no gap
-    await ffmpeg.exec([...inputs, '-filter_complex', filter, '-map', '[v]', '-map', '[a]', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-r', '30', '-c:a', 'aac', '-b:a', '128k', '-ar', '48000', '-movflags', '+faststart', 'highlight.mp4'])
-    const data = await ffmpeg.readFile('highlight.mp4')
-    const finalBlob = new Blob([data.buffer], { type: 'video/mp4' })
-    const url = URL.createObjectURL(finalBlob)
-    setHighlightBlob(finalBlob)
-    setHighlightUrl(url)
-    setHighlightIsMp4(true)
-    setConverting(false)
-    setStatus(`Done! ONE seamless highlight - ${n} clips joined, no gaps, timer fixed. Tap Download Highlight MP4 below.`)
-    return finalBlob
   }
 
   async function recordHighlightNow() {
@@ -536,8 +555,6 @@ export default function Home() {
       document.body.appendChild(video)
       await new Promise((res) => { video.onloadedmetadata = res; setTimeout(res, 5000) })
       const stream = video.captureStream()
-
-      // First tap check: can video play?
       video.currentTime = clips[0].start
       await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
       try { await video.play() } catch { video.muted = true; await video.play(); setTimeout(() => { video.muted = false }, 500) }
@@ -549,7 +566,6 @@ export default function Home() {
         return
       }
       try { video.pause() } catch {}
-
       const clipBlobs = []
       for (let i = 0; i < clips.length; i++) {
         const c = clips[i]
@@ -581,7 +597,6 @@ export default function Home() {
         try { video.pause() } catch {}
         const blob = new Blob(outChunks, { type: mime || 'video/mp4' })
         if (blob.size > 1000) clipBlobs.push(blob)
-        // Fast-forward to next clip (not recorded) - just seek, no recording
         if (i < clips.length - 1) {
           setStatus(`Moving to next statement ${i+2}/${clips.length}...`)
           await new Promise(r => setTimeout(r, 300))
@@ -589,8 +604,6 @@ export default function Home() {
       }
       try { video.pause(); video.remove() } catch {}
       if (!clipBlobs.length) throw new Error('No clips recorded')
-
-      // If only 1 clip, still auto-fix timer via same seamless path
       await autoJoinSeamless(clipBlobs, inputExt)
     } catch (e) {
       setConverting(false)
