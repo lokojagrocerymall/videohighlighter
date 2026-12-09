@@ -80,7 +80,6 @@ export default function Home() {
         const partNumber = i + 1
         let etag = null
         let attempt = 0
-        // FIX: cap retries at 3 - old code retried forever on an expired uploadId
         while (!etag && attempt < 3) {
           attempt++
           try {
@@ -92,7 +91,6 @@ export default function Home() {
           } catch (err) {
             if (attempt >= 3) {
               setStatus(`Upload stopped: Part ${partNumber} failed 3 times. This upload has expired. Tap "Upload & Get Highlight" to start a fresh upload. Do NOT tap Resume Upload.`)
-              // Clear dead uploadId so Resume cannot restart it again
               ref.current.uploadId = ''
               ref.current.key = ''
               return
@@ -128,7 +126,6 @@ export default function Home() {
     setStatus('Pausing Upload...')
   }
 
-  // FIX: Guarded Resume - never restarts a dead/expired upload
   function handleResume() {
     if (!ref.current.uploadId || !ref.current.key) {
       setStatus('No upload to resume. If Generate failed, tap Generate Highlight again - not Resume Upload.')
@@ -183,8 +180,6 @@ export default function Home() {
     return text
   }
 
-  // FALLBACK for big files: extract audio via video player in 5-min pieces, 2x speed, low memory.
-  // No whole-file decode, so no OOM.
   async function transcribeViaVideo(fileCopy, duration, setStatusFn) {
     const video = document.createElement('video')
     video.muted = false
@@ -200,12 +195,13 @@ export default function Home() {
     const audioOnly = new MediaStream(audioTracks)
     const results = []
     let skipped = 0
-    const SEG = 300 // 5 mins per extraction
+    const SEG = 300
     const totalSegs = Math.ceil(duration / SEG)
     for (let s = 0; s < totalSegs; s++) {
       const segStart = s * SEG
       const segEnd = Math.min(segStart + SEG, duration)
-      setStatusFn(`Extracting audio ${s+1}/${totalSegs} (${Math.round(segStart/60)}min)... at 2x speed, low memory.`)
+      // FIX: Explain the pause - play 2.5min, then pause ~1min to transcribe is NORMAL
+      setStatusFn(`Low-memory: Playing ${s+1}/${totalSegs} (${Math.round(segStart/60)}min) at 2x for ~${Math.round((segEnd-segStart)/2/60*10)/10} min, then it will PAUSE ~1 min to transcribe. Pause is normal, do not tap.`)
       video.currentTime = segStart
       await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
       video.playbackRate = 2
@@ -225,14 +221,15 @@ export default function Home() {
       let ok = false
       for (let attempt = 0; attempt < 2 && !ok; attempt++) {
         try {
-          setStatusFn(`Transcribing ${s+1}/${totalSegs} (${Math.round(segStart/60)}min)...`)
-          const res = await fetchWithTimeout(`${WORKER}/transcribe`, { method: 'POST', body: blob }, 60000)
+          setStatusFn(`Transcribing ${s+1}/${totalSegs} (${Math.round(segStart/60)}min)... Video paused on purpose, please wait ~1 min.`)
+          const res = await fetchWithTimeout(`${WORKER}/transcribe`, { method: 'POST', body: blob }, 90000)
           const tData = await res.json()
           if (tData.error) throw new Error('Whisper: ' + tData.error)
           text = tData.text || tData.result?.text || ''
+          if (!text.trim()) throw new Error('Whisper returned empty text for this segment')
           ok = true
         } catch (e) {
-          if (attempt === 1) skipped++
+          if (attempt === 1) { skipped++; text = `[unclear / no speech in this segment]` }
           else await new Promise(r => setTimeout(r, 1000))
         }
       }
@@ -309,13 +306,26 @@ export default function Home() {
         skipped = fb.skipped
       }
       if (!transcript.trim()) throw new Error('No audio could be transcribed')
-      setStatus('Step 3/3: Picking best moments...')
-      const shortTranscript = transcript.slice(0, 12000)
-      const pickRes = await fetchWithTimeout(`${WORKER}/pick`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ transcript: shortTranscript })
-      }, 30000)
-      const pickData = await pickRes.json()
+      setStatus('Step 3/3: Picking best moments... (up to 90s, please wait)')
+      // FIX: Pick with 90s timeout + retry - old 30s timeout caused "signal is aborted"
+      const shortTranscript = transcript.slice(0, 8000)
+      let pickData = null
+      let pickErr = null
+      for (let attempt = 0; attempt < 2 && !pickData; attempt++) {
+        try {
+          setStatus(`Step 3/3: Picking best moments... try ${attempt+1}/2 (up to 90s)`)
+          const pickRes = await fetchWithTimeout(`${WORKER}/pick`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ transcript: shortTranscript })
+          }, 90000)
+          pickData = await pickRes.json()
+          if (pickData.error) throw new Error(pickData.error)
+        } catch (e) {
+          pickErr = e
+          if (attempt === 0) await new Promise(r => setTimeout(r, 2000))
+        }
+      }
+      if (!pickData) throw new Error('Pick failed: ' + (pickErr?.message || 'timeout'))
       let pickText = pickData.response || pickData.result?.response || JSON.stringify(pickData)
       const match = pickText.match(/\{[\s\S]*\}/)
       let clips = []
