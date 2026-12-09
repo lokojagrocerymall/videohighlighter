@@ -10,6 +10,7 @@ export default function Home() {
   const [highlightUrl, setHighlightUrl] = useState(null)
   const [transcriptPreview, setTranscriptPreview] = useState('')
   const [readyClips, setReadyClips] = useState(null)
+  const [needLowMemoryTap, setNeedLowMemoryTap] = useState(false)
   const ref = useRef({ paused: false, uploadedParts: [], uploadId: '', key: '', nextPart: 0, fileCopy: null, fileName: '', duration: 0, totalMins: 0, skipped: 0 })
 
   function formatSize(b) {
@@ -25,6 +26,7 @@ export default function Home() {
     setStatus('')
     setHighlightUrl(null)
     setReadyClips(null)
+    setNeedLowMemoryTap(false)
     setStatus('Locking file in... do not leave this page.')
     try {
       const buf = await picked.arrayBuffer()
@@ -200,12 +202,19 @@ export default function Home() {
     for (let s = 0; s < totalSegs; s++) {
       const segStart = s * SEG
       const segEnd = Math.min(segStart + SEG, duration)
-      // FIX: Explain the pause - play 2.5min, then pause ~1min to transcribe is NORMAL
-      setStatusFn(`Low-memory: Playing ${s+1}/${totalSegs} (${Math.round(segStart/60)}min) at 2x for ~${Math.round((segEnd-segStart)/2/60*10)/10} min, then it will PAUSE ~1 min to transcribe. Pause is normal, do not tap.`)
+      setStatusFn(`Low-memory: Playing ${s+1}/${totalSegs} (${Math.round(segStart/60)}min) at 2x, then PAUSE ~1 min to transcribe. Pause is normal, do not tap.`)
       video.currentTime = segStart
       await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
       video.playbackRate = 2
+      // This play() is now called from YOUR tap chain, so Chrome allows it
       try { await video.play() } catch { video.muted = true; await video.play(); setTimeout(() => { video.muted = false }, 500) }
+      // VERIFY it is really moving - if not, stop and tell user instead of recording silence
+      const t0 = video.currentTime
+      await new Promise(r => setTimeout(r, 1000))
+      if (video.paused || video.currentTime === t0) {
+        try { video.remove() } catch {}
+        throw new Error('Video is blocked by Chrome. Tap the small video to PLAY it, then tap the Low-Memory button again.')
+      }
       const rec = new MediaRecorder(audioOnly, { mimeType: 'audio/webm' })
       const chunks = []
       rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data) }
@@ -240,12 +249,55 @@ export default function Home() {
     return { transcript: results.join(''), skipped }
   }
 
+  async function pickClips(transcript, duration) {
+    setStatus('Step 3/3: Picking best moments... (up to 90s, please wait)')
+    const shortTranscript = transcript.slice(0, 8000)
+    let pickData = null
+    let pickErr = null
+    for (let attempt = 0; attempt < 2 && !pickData; attempt++) {
+      try {
+        setStatus(`Step 3/3: Picking best moments... try ${attempt+1}/2 (up to 90s)`)
+        const pickRes = await fetchWithTimeout(`${WORKER}/pick`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ transcript: shortTranscript })
+        }, 90000)
+        pickData = await pickRes.json()
+        if (pickData.error) throw new Error(pickData.error)
+      } catch (e) {
+        pickErr = e
+        if (attempt === 0) await new Promise(r => setTimeout(r, 2000))
+      }
+    }
+    if (!pickData) throw new Error('Pick failed: ' + (pickErr?.message || 'timeout'))
+    let pickText = pickData.response || pickData.result?.response || JSON.stringify(pickData)
+    const match = pickText.match(/\{[\s\S]*\}/)
+    let clips = []
+    try {
+      if (match) {
+        const picked = JSON.parse(match[0])
+        clips = picked.clips || []
+      }
+    } catch {}
+    if (!clips.length) {
+      const third = Math.floor(duration / 3)
+      clips = [
+        { start: 10, end: 30 },
+        { start: third, end: third + 20 },
+        { start: third * 2, end: third * 2 + 20 },
+      ].filter(c => c.end <= duration)
+      if (!clips.length) clips = [{ start: 0, end: Math.min(20, duration) }]
+    }
+    return clips
+  }
+
+  // STEP 1: Fast path only. If decode fails, STOP and ask for a tap - do NOT auto-start low-memory.
   async function generateHighlight() {
     const workingFile = getWorkingFile()
     if (!workingFile) return alert('Choose a video first')
     try {
       setHighlightUrl(null)
       setReadyClips(null)
+      setNeedLowMemoryTap(false)
       const fileCopy = workingFile
       const tmpVideo = document.createElement('video')
       tmpVideo.preload = 'metadata'
@@ -255,98 +307,74 @@ export default function Home() {
       const totalMins = Math.round(duration / 60)
       ref.current.duration = duration
       ref.current.totalMins = totalMins
-      let transcript = ''
-      let skipped = 0
-      let usedFallback = false
+      setStatus(`Step 1/3: Decoding audio FAST (${totalMins} mins)...`)
+      const arrayBuf = await fileCopy.arrayBuffer()
+      const audioCtx = new (window.AudioContext || window.webkitAudioContext)()
+      let audioBuffer = null
       try {
-        setStatus(`Step 1/3: Decoding audio FAST (${totalMins} mins)...`)
-        const arrayBuf = await fileCopy.arrayBuffer()
-        const audioCtx = new (window.AudioContext || window.webkitAudioContext)()
-        let audioBuffer
-        try {
-          audioBuffer = await audioCtx.decodeAudioData(arrayBuf)
-        } catch (decodeErr) {
-          try { audioCtx.close() } catch {}
-          throw decodeErr
-        }
-        const dur = audioBuffer.duration || duration
-        setStatus(`Decoded ${totalMins} mins! Step 2/3: Transcribing (3 at a time)...`)
-        const totalChunks = Math.ceil(dur / 30)
-        const results = new Array(totalChunks).fill('')
-        let done = 0
-        const CONCURRENCY = 3
-        for (let batchStart = 0; batchStart < totalChunks; batchStart += CONCURRENCY) {
-          const batch = []
-          for (let k = 0; k < CONCURRENCY && batchStart + k < totalChunks; k++) {
-            const idx = batchStart + k
-            const start = idx * 30
-            batch.push((async () => {
-              let text = ''
-              let ok = false
-              for (let attempt = 0; attempt < 2 && !ok; attempt++) {
-                try { text = await transcribeOneChunk(audioBuffer, start, dur); ok = true }
-                catch (e) { if (attempt === 1) { skipped++ } else { await new Promise(r => setTimeout(r, 800)) } }
-              }
-              results[idx] = ok ? `\n[${start}s-${start+30}s] ${text}` : ''
-              done++
-              setStatus(`Transcribing ${done}/${totalChunks} (${Math.round((done/totalChunks)*100)}% - 3 at a time)...`)
-              setTranscriptPreview(results.slice(0, idx + 1).join('').slice(-400))
-            })())
-          }
-          await Promise.all(batch)
-        }
+        audioBuffer = await audioCtx.decodeAudioData(arrayBuf)
+      } catch (decodeErr) {
         try { audioCtx.close() } catch {}
-        transcript = results.join('')
-      } catch (e) {
-        console.log('Decode failed, using fallback', e.message)
-        usedFallback = true
-        setStatus(`Decode too big for phone memory (${totalMins} mins). Switching to low-memory mode...`)
-        const fb = await transcribeViaVideo(fileCopy, duration, (s) => setStatus(s))
-        transcript = fb.transcript
-        skipped = fb.skipped
+        // FIX: Do NOT auto-start low-memory here - gesture is lost, video will freeze.
+        // Ask user for a fresh tap to unlock video playback.
+        setNeedLowMemoryTap(true)
+        setStatus(`Decode too big for phone memory (${totalMins} mins). Tap the ORANGE "Start Low-Memory" button below - that tap unlocks video playback.`)
+        return
       }
+      const dur = audioBuffer.duration || duration
+      setStatus(`Decoded ${totalMins} mins! Step 2/3: Transcribing (3 at a time)...`)
+      const totalChunks = Math.ceil(dur / 30)
+      const results = new Array(totalChunks).fill('')
+      let skipped = 0
+      let done = 0
+      const CONCURRENCY = 3
+      for (let batchStart = 0; batchStart < totalChunks; batchStart += CONCURRENCY) {
+        const batch = []
+        for (let k = 0; k < CONCURRENCY && batchStart + k < totalChunks; k++) {
+          const idx = batchStart + k
+          const start = idx * 30
+          batch.push((async () => {
+            let text = ''
+            let ok = false
+            for (let attempt = 0; attempt < 2 && !ok; attempt++) {
+              try { text = await transcribeOneChunk(audioBuffer, start, dur); ok = true }
+              catch (e) { if (attempt === 1) { skipped++ } else { await new Promise(r => setTimeout(r, 800)) } }
+            }
+            results[idx] = ok ? `\n[${start}s-${start+30}s] ${text}` : ''
+            done++
+            setStatus(`Transcribing ${done}/${totalChunks} (${Math.round((done/totalChunks)*100)}% - 3 at a time)...`)
+            setTranscriptPreview(results.slice(0, idx + 1).join('').slice(-400))
+          })())
+        }
+        await Promise.all(batch)
+      }
+      try { audioCtx.close() } catch {}
+      const transcript = results.join('')
       if (!transcript.trim()) throw new Error('No audio could be transcribed')
-      setStatus('Step 3/3: Picking best moments... (up to 90s, please wait)')
-      // FIX: Pick with 90s timeout + retry - old 30s timeout caused "signal is aborted"
-      const shortTranscript = transcript.slice(0, 8000)
-      let pickData = null
-      let pickErr = null
-      for (let attempt = 0; attempt < 2 && !pickData; attempt++) {
-        try {
-          setStatus(`Step 3/3: Picking best moments... try ${attempt+1}/2 (up to 90s)`)
-          const pickRes = await fetchWithTimeout(`${WORKER}/pick`, {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ transcript: shortTranscript })
-          }, 90000)
-          pickData = await pickRes.json()
-          if (pickData.error) throw new Error(pickData.error)
-        } catch (e) {
-          pickErr = e
-          if (attempt === 0) await new Promise(r => setTimeout(r, 2000))
-        }
-      }
-      if (!pickData) throw new Error('Pick failed: ' + (pickErr?.message || 'timeout'))
-      let pickText = pickData.response || pickData.result?.response || JSON.stringify(pickData)
-      const match = pickText.match(/\{[\s\S]*\}/)
-      let clips = []
-      try {
-        if (match) {
-          const picked = JSON.parse(match[0])
-          clips = picked.clips || []
-        }
-      } catch {}
-      if (!clips.length) {
-        const third = Math.floor(duration / 3)
-        clips = [
-          { start: 10, end: 30 },
-          { start: third, end: third + 20 },
-          { start: third * 2, end: third * 2 + 20 },
-        ].filter(c => c.end <= duration)
-        if (!clips.length) clips = [{ start: 0, end: Math.min(20, duration) }]
-      }
+      const clips = await pickClips(transcript, duration)
       ref.current.skipped = skipped
       setReadyClips(clips)
-      setStatus(`AI picked ${clips.length} clips${usedFallback ? ' (low-memory mode)' : ''}. Now TAP the green Record button below.`)
+      setStatus(`AI picked ${clips.length} clips. Now TAP the green Record button below.`)
+    } catch (e) {
+      setStatus('Highlight ERROR: ' + (e?.message || String(e)))
+      console.error(e)
+    }
+  }
+
+  // STEP 1b: Called DIRECTLY from user's tap - so video.play() is allowed in low-memory mode
+  async function startLowMemoryTranscribe() {
+    const fileCopy = getWorkingFile()
+    const duration = ref.current.duration
+    if (!fileCopy || !duration) return alert('Tap Generate Highlight first')
+    try {
+      setNeedLowMemoryTap(false)
+      setStatus('Low-memory mode starting from your tap - video should now MOVE...')
+      const fb = await transcribeViaVideo(fileCopy, duration, (s) => setStatus(s))
+      if (!fb.transcript.trim()) throw new Error('No audio could be transcribed')
+      const clips = await pickClips(fb.transcript, duration)
+      ref.current.skipped = fb.skipped
+      setReadyClips(clips)
+      setStatus(`AI picked ${clips.length} clips (low-memory mode). Now TAP the green Record button below.`)
     } catch (e) {
       setStatus('Highlight ERROR: ' + (e?.message || String(e)))
       console.error(e)
@@ -429,7 +457,7 @@ export default function Home() {
     <div style={{ maxWidth:500, margin:'40px auto', padding:20, fontFamily:'sans-serif' }}>
       <h1>VideoHighlighter 🎬</h1>
       <p>Upload a 2hr video. Get a 30s - 3min highlight.</p>
-      <p style={{ fontSize:13, color:'#555' }}>2 taps: 1) Generate picks clips (3x faster), 2) Record records them. Big files use low-memory mode.</p>
+      <p style={{ fontSize:13, color:'#555' }}>Big files need 3 taps: 1) Generate, 2) Start Low-Memory, 3) Record. Each tap unlocks video playback.</p>
       <input type="file" accept="video/*" onChange={handleFileSelect} />
       {file && <p style={{fontSize:14}}>Selected: {file.name} - {formatSize(file.size)}</p>}
       <br/>
@@ -438,6 +466,9 @@ export default function Home() {
       <button onClick={handleResume} style={{ padding:'12px 16px', background:'#0a7', color:'white', borderRadius:8, border:'none' }}>Resume Upload</button>
       <br/><br/>
       <button onClick={generateHighlight} style={{ padding:'14px 20px', background:'#6a0dad', color:'white', borderRadius:8, border:'none', width:'100%', fontSize:16, fontWeight:'bold' }}>Generate Highlight ✨</button>
+      {needLowMemoryTap && (
+        <button onClick={startLowMemoryTranscribe} style={{ padding:'16px 20px', background:'#e67e00', color:'white', borderRadius:8, border:'none', width:'100%', fontSize:18, fontWeight:'bold', marginTop:10 }}>▶️ Start Low-Memory Transcribe</button>
+      )}
       {readyClips && (
         <button onClick={recordHighlightNow} style={{ padding:'16px 20px', background:'#0a7', color:'white', borderRadius:8, border:'none', width:'100%', fontSize:18, fontWeight:'bold', marginTop:10 }}>▶️ Record Highlight Now</button>
       )}
