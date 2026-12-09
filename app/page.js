@@ -219,7 +219,7 @@ export default function Home() {
         ].filter(c => c.end <= duration)
         if (!clips.length) clips = [{ start: 0, end: Math.min(20, duration) }]
       }
-      setStatus(`AI picked ${clips.length} clips. Recording...`)
+      setStatus(`AI picked ${clips.length} clips. Recording ONE file, audio delayed to match video...`)
 
       const video = document.createElement('video')
       video.muted = false
@@ -231,25 +231,27 @@ export default function Home() {
       document.body.appendChild(video)
       await new Promise((res) => { video.onloadedmetadata = res; setTimeout(res, 5000) })
 
-      const stream = video.captureStream()
-      const rec = new MediaRecorder(stream, { mimeType: 'video/webm', videoBitsPerSecond: 2500000 })
+      // ONE FILE, AUDIO DELAY FIX:
+      // Video lags ~0.4s on every seek, audio does not. So we delay audio by 0.4s * clipIndex.
+      // Clip 1: 0s delay, Clip 2: 0.4s, Clip 3: 0.8s. Audio waits for video.
+      const rawStream = video.captureStream()
+      const videoTrack = rawStream.getVideoTracks()[0]
+      const audioTrack = rawStream.getAudioTracks()[0]
+      const mixCtx = new (window.AudioContext || window.webkitAudioContext)()
+      const src = mixCtx.createMediaStreamSource(new MediaStream([audioTrack]))
+      const delayNode = mixCtx.createDelay(2.0)
+      delayNode.delayTime.value = 0
+      const dest = mixCtx.createMediaStreamDestination()
+      src.connect(delayNode)
+      delayNode.connect(dest)
+      const mixed = new MediaStream([videoTrack, ...dest.stream.getAudioTracks()])
+
+      const rec = new MediaRecorder(mixed, { mimeType: 'video/webm', videoBitsPerSecond: 2500000 })
       const outChunks = []
       rec.ondataavailable = e => { if (e.data.size) outChunks.push(e.data) }
       const stopped = new Promise(r => rec.onstop = r)
 
-      // FIX SYNC: Start recorder ONLY after video is really playing with a picture.
-      // And PAUSE recorder during every seek, RESUME only after picture is back.
-      // This stops audio running ahead while video is still finding the frame.
-      const waitForPlayingPicture = async () => {
-        // Wait until video has a frame and is playing
-        for (let k = 0; k < 20; k++) {
-          if (!video.paused && video.readyState >= 3 && video.currentTime > 0) break
-          await new Promise(r => setTimeout(r, 100))
-        }
-        // Extra settle time so first frame is in the recorder
-        await new Promise(r => setTimeout(r, 400))
-      }
-
+      // No pause/resume. One continuous recording, just jumps.
       video.muted = false
       video.currentTime = clips[0].start
       await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
@@ -258,22 +260,19 @@ export default function Home() {
         try { await video.play() } catch {}
         setTimeout(() => { video.muted = false }, 500)
       }
-      await waitForPlayingPicture()
+      await new Promise(r => setTimeout(r, 400))
       rec.start(250)
 
       for (let i = 0; i < clips.length; i++) {
         const c = clips[i]
         const clipLen = c.end - c.start
         if (i > 0) {
-          setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)... Jumping, recorder paused during jump.`)
-          // Pause recorder FIRST - no audio recorded during seek
-          try { if (rec.state === 'recording') rec.pause() } catch {}
+          setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)... Audio delayed ${(0.4*i).toFixed(1)}s to match video.`)
+          // Increase audio delay BEFORE the jump, so new clip's audio waits for its video
+          try { delayNode.delayTime.setTargetAtTime(0.4 * i, mixCtx.currentTime, 0.05) } catch { delayNode.delayTime.value = 0.4 * i }
           video.currentTime = c.start
           await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
           if (video.paused) { try { await video.play() } catch {} }
-          await waitForPlayingPicture()
-          // Resume only now that video + audio are together again
-          try { if (rec.state === 'paused') rec.resume() } catch {}
         } else {
           setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)...`)
         }
@@ -290,10 +289,10 @@ export default function Home() {
       }
       rec.stop()
       await stopped
-      try { video.pause(); video.remove() } catch {}
+      try { video.pause(); video.remove(); await mixCtx.close() } catch {}
       const url = URL.createObjectURL(new Blob(outChunks, { type: 'video/webm' }))
       setHighlightUrl(url)
-      setStatus(`Done! Highlight ready - ${clips.length} clips from full ${totalMins}min video. Skipped ${skipped} bad chunks. Watch below.`)
+      setStatus(`Done! ONE highlight file - ${clips.length} clips, audio delayed to match video. Skipped ${skipped} bad chunks.`)
     } catch (e) {
       setStatus('Highlight ERROR: ' + (e?.message || String(e)))
       console.error(e)
@@ -304,7 +303,7 @@ export default function Home() {
     <div style={{ maxWidth:500, margin:'40px auto', padding:20, fontFamily:'sans-serif' }}>
       <h1>VideoHighlighter 🎬</h1>
       <p>Upload a 2hr video. Get a 30s - 3min highlight.</p>
-      <p style={{ fontSize:13, color:'#555' }}>Fast mode: decodes audio without playing. Works on mobile.</p>
+      <p style={{ fontSize:13, color:'#555' }}>One file, audio delayed to match video. No CapCut needed.</p>
       <input type="file" accept="video/*" onChange={handleFileSelect} />
       {file && <p style={{fontSize:14}}>Selected: {file.name} - {formatSize(file.size)}</p>}
       <br/>
@@ -320,7 +319,7 @@ export default function Home() {
       {highlight && <p style={{fontSize:13, color:'green'}}>Saved in R2 as: {highlight}</p>}
       {highlightUrl && (
         <div style={{marginTop:20}}>
-          <h3>Your Highlight:</h3>
+          <h3>Your Highlight - ONE file:</h3>
           <video src={highlightUrl} controls style={{width:'100%', borderRadius:10}} />
           <br/>
           <a href={highlightUrl} download="highlight.webm" style={{display:'inline-block', marginTop:10, padding:'12px 20px', background:'black', color:'white', borderRadius:8, textDecoration:'none'}}>Download Highlight ⬇️</a>
