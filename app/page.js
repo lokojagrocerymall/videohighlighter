@@ -18,7 +18,11 @@ export default function Home() {
     return (b/1024/1024).toFixed(1)+' MB'
   }
 
-  // FIX 1: Remove Whisper hallucinations - repeated same word = music/singing, not speech
+  // RULE: 2 mins highlight for every 20 mins video = 10% of duration, min 60s, max 300s
+  function targetHighlightSeconds(duration) {
+    return Math.min(300, Math.max(60, Math.round(duration * 0.10)))
+  }
+
   function cleanTranscriptText(text) {
     if (!text) return ''
     const words = text.trim().split(/\s+/).filter(Boolean)
@@ -27,14 +31,12 @@ export default function Home() {
     for (const w of words) { const k = w.toLowerCase().replace(/[^a-z0-9\u0900-\u097F]/g,''); counts[k] = (counts[k] || 0) + 1 }
     const maxCount = Math.max(...Object.values(counts))
     const uniqueRatio = Object.keys(counts).length / words.length
-    // Same word >40% of chunk, or <20% unique words = hallucination
     if (maxCount / words.length > 0.4 || uniqueRatio < 0.2) {
       return '[singing / music / shouting - no clear words, high energy]'
     }
     return text
   }
 
-  // FIX 2: Measure loudness / energy per chunk - loud = likely highlight for church videos
   function energyLabel(audioBuffer, startSec, endSec) {
     try {
       const sr = audioBuffer.sampleRate
@@ -51,35 +53,30 @@ export default function Home() {
     } catch { return 'MED' }
   }
 
-  // FIX 3: Expand clips if AI gave too short a highlight
   function expandClipsToTarget(clips, duration) {
     if (!clips.length) return clips
-    // Target: 15% of video, min 90s, max 180s
-    const target = Math.min(180, Math.max(90, Math.round(duration * 0.15)))
+    const target = targetHighlightSeconds(duration)
     let sorted = [...clips].sort((a, b) => a.start - b.start)
-    // First, expand each clip to at least 35s, max 60s, without overlapping
     sorted = sorted.map((c, idx) => {
       let start = c.start
       let end = c.end
-      const want = 40
+      const want = 30
       if (end - start < want) {
         const extra = want - (end - start)
         start = Math.max(0, start - Math.floor(extra / 2))
         end = Math.min(duration, end + Math.ceil(extra / 2))
-        // Avoid overlap with previous
         if (idx > 0 && start < sorted[idx-1].end + 2) start = sorted[idx-1].end + 2
         if (idx > 0 && start >= end) { start = sorted[idx-1].end + 2; end = start + 20 }
       }
       return { start: Math.floor(start), end: Math.floor(end) }
     })
     let total = sorted.reduce((s, c) => s + (c.end - c.start), 0)
-    // If still short, add extra clips in gaps (every ~1/5 of video) until target reached
     if (total < target) {
       const needed = target - total
-      const addCount = Math.ceil(needed / 40)
+      const addCount = Math.ceil(needed / 30)
       for (let k = 0; k < addCount; k++) {
         const pos = Math.floor(duration * (k + 1) / (addCount + 1))
-        const nc = { start: pos, end: Math.min(duration, pos + 40) }
+        const nc = { start: pos, end: Math.min(duration, pos + 30) }
         const overlaps = sorted.some(c => !(nc.end < c.start - 5 || nc.start > c.end + 5))
         if (!overlaps) sorted.push(nc)
       }
@@ -321,7 +318,8 @@ export default function Home() {
   async function pickClips(transcript, duration) {
     setStatus('Step 3/3: Picking best moments... (up to 90s, please wait)')
     const shortTranscript = transcript.slice(0, 10000)
-    const targetSeconds = Math.min(180, Math.max(90, Math.round(duration * 0.15)))
+    const targetSeconds = targetHighlightSeconds(duration)
+    const numClips = Math.max(3, Math.round(targetSeconds / 30))
     let pickData = null
     let pickErr = null
     for (let attempt = 0; attempt < 2 && !pickData; attempt++) {
@@ -332,9 +330,9 @@ export default function Home() {
           body: JSON.stringify({
             transcript: shortTranscript,
             targetSeconds,
-            numClips: 5,
-            clipSeconds: 35,
-            instruction: `Pick 5 clips, each 30-40 seconds, total about ${targetSeconds} seconds. Prefer HIGH energy, clear speech, shouting, singing peaks, laughter, applause. Avoid LOW energy / silent / music-only parts if possible.`
+            numClips,
+            clipSeconds: 30,
+            instruction: `Pick ${numClips} clips, each about 30 seconds, total about ${targetSeconds} seconds. Rule: 2 minutes highlight for every 20 minutes of video. Prefer HIGH energy, clear speech, shouting, singing peaks, laughter, applause. Avoid LOW energy / silent / music-only parts if possible.`
           })
         }, 90000)
         pickData = await pickRes.json()
@@ -357,13 +355,12 @@ export default function Home() {
     if (!clips.length) {
       const third = Math.floor(duration / 3)
       clips = [
-        { start: 10, end: 50 },
-        { start: third, end: third + 40 },
-        { start: third * 2, end: third * 2 + 40 },
+        { start: 10, end: 40 },
+        { start: third, end: third + 30 },
+        { start: third * 2, end: third * 2 + 30 },
       ].filter(c => c.end <= duration)
-      if (!clips.length) clips = [{ start: 0, end: Math.min(40, duration) }]
+      if (!clips.length) clips = [{ start: 0, end: Math.min(30, duration) }]
     }
-    // FIX: Expand to target even if Worker returns only 3 short clips
     clips = expandClipsToTarget(clips, duration)
     return clips
   }
@@ -384,7 +381,7 @@ export default function Home() {
       const totalMins = Math.round(duration / 60)
       ref.current.duration = duration
       ref.current.totalMins = totalMins
-      setStatus(`Step 1/3: Decoding audio FAST (${totalMins} mins)...`)
+      setStatus(`Step 1/3: Decoding audio FAST (${totalMins} mins)... Target highlight: ${targetHighlightSeconds(duration)}s (2 mins per 20 mins video).`)
       const arrayBuf = await fileCopy.arrayBuffer()
       const audioCtx = new (window.AudioContext || window.webkitAudioContext)()
       let audioBuffer = null
@@ -431,7 +428,7 @@ export default function Home() {
       ref.current.skipped = skipped
       setReadyClips(clips)
       const totalSec = clips.reduce((s, c) => s + (c.end - c.start), 0)
-      setStatus(`AI picked ${clips.length} clips, total ${totalSec}s. Now TAP the green Record button below.`)
+      setStatus(`AI picked ${clips.length} clips, total ${totalSec}s (target ${targetHighlightSeconds(duration)}s). Now TAP the green Record button below.`)
     } catch (e) {
       setStatus('Highlight ERROR: ' + (e?.message || String(e)))
       console.error(e)
@@ -451,7 +448,7 @@ export default function Home() {
       ref.current.skipped = fb.skipped
       setReadyClips(clips)
       const totalSec = clips.reduce((s, c) => s + (c.end - c.start), 0)
-      setStatus(`AI picked ${clips.length} clips, total ${totalSec}s (low-memory mode). Now TAP the green Record button below.`)
+      setStatus(`AI picked ${clips.length} clips, total ${totalSec}s (target ${targetHighlightSeconds(duration)}s, low-memory mode). Now TAP the green Record button below.`)
     } catch (e) {
       setStatus('Highlight ERROR: ' + (e?.message || String(e)))
       console.error(e)
@@ -552,8 +549,8 @@ export default function Home() {
   return (
     <div style={{ maxWidth:500, margin:'40px auto', padding:20, fontFamily:'sans-serif' }}>
       <h1>VideoHighlighter 🎬</h1>
-      <p>Upload a 2hr video. Get a 30s - 3min highlight.</p>
-      <p style={{ fontSize:13, color:'#555' }}>Big files need 3 taps: 1) Generate, 2) Start Low-Memory, 3) Record. Each tap unlocks video playback.</p>
+      <p>Upload a 2hr video. Get a highlight - 2 mins for every 20 mins of video.</p>
+      <p style={{ fontSize:13, color:'#555' }}>Rule: 2 mins highlight per 20 mins video. Big files need 3 taps: 1) Generate, 2) Start Low-Memory, 3) Record.</p>
       <input type="file" accept="video/*" onChange={handleFileSelect} />
       {file && <p style={{fontSize:14}}>Selected: {file.name} - {formatSize(file.size)}</p>}
       <br/>
