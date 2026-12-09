@@ -102,6 +102,18 @@ export default function Home() {
     return sorted
   }
 
+  // FIX: Local fallback when Worker /pick is unreachable - never kill highlight for a network blip
+  function localFallbackClips(duration) {
+    const target = targetHighlightSeconds(duration)
+    const num = Math.max(3, Math.round(target / 30))
+    const clips = []
+    for (let k = 0; k < num; k++) {
+      const start = Math.floor(duration * (k + 0.5) / num)
+      clips.push({ start, end: Math.min(duration, start + 30) })
+    }
+    return clips
+  }
+
   async function handleFileSelect(e) {
     const picked = e.target.files[0]
     if (!picked) return
@@ -361,7 +373,12 @@ export default function Home() {
         if (attempt === 0) await new Promise(r => setTimeout(r, 2000))
       }
     }
-    if (!pickData) throw new Error('Pick failed: ' + (pickErr?.message || 'timeout'))
+    // FIX: Never throw on Pick failure - use local fallback so user still gets a highlight
+    if (!pickData) {
+      console.log('Pick failed, using local fallback', pickErr)
+      const fallback = localFallbackClips(duration)
+      return expandClipsToTarget(fallback, duration)
+    }
     let pickText = pickData.response || pickData.result?.response || JSON.stringify(pickData)
     const match = pickText.match(/\{[\s\S]*\}/)
     let clips = []
@@ -372,13 +389,7 @@ export default function Home() {
       }
     } catch {}
     if (!clips.length) {
-      const third = Math.floor(duration / 3)
-      clips = [
-        { start: 10, end: 40 },
-        { start: third, end: third + 30 },
-        { start: third * 2, end: third * 2 + 30 },
-      ].filter(c => c.end <= duration)
-      if (!clips.length) clips = [{ start: 0, end: Math.min(30, duration) }]
+      clips = localFallbackClips(duration)
     }
     clips = expandClipsToTarget(clips, duration)
     return clips
@@ -476,7 +487,6 @@ export default function Home() {
     }
   }
 
-  // FIX: Load ffmpeg at RUNTIME only - Webpack must not see the https:// URL at build time
   async function convertToMp4() {
     const srcBlob = highlightBlob
     if (!srcBlob) return alert('Record a highlight first')
@@ -484,7 +494,6 @@ export default function Home() {
     try {
       setConverting(true)
       setStatus('Converting to MP4... Loading converter (one time, ~30s). Do not leave this page.')
-      // This Function trick hides the URL from Webpack / Next.js build
       const loadFfmpeg = new Function('return import("https://unpkg.com/@ffmpeg/ffmpeg@0.12.15/dist/esm/index.js")')
       const { createFFmpeg, fetchFile } = await loadFfmpeg()
       const ffmpeg = createFFmpeg({ log: false })
