@@ -71,7 +71,7 @@ export default function Home() {
         if (ref.current.paused) {
           ref.current.uploadedParts = parts
           ref.current.nextPart = i
-          setStatus(`Paused at ${Math.round((i/totalParts)*100)}%. Tap Resume.`)
+          setStatus(`Paused Upload at ${Math.round((i/totalParts)*100)}%. Tap Resume Upload.`)
           return
         }
         const start = i * CHUNK
@@ -80,20 +80,29 @@ export default function Home() {
         const partNumber = i + 1
         let etag = null
         let attempt = 0
-        while (!etag) {
+        // FIX: cap retries at 3 - old code retried forever on an expired uploadId
+        while (!etag && attempt < 3) {
           attempt++
           try {
-            setStatus(`Uploading part ${partNumber}/${totalParts} (try ${attempt})`)
+            setStatus(`Uploading part ${partNumber}/${totalParts} (try ${attempt}/3)`)
             const res = await fetch(`${WORKER}/part?key=${encodeURIComponent(key)}&uploadId=${encodeURIComponent(uploadId)}&partNumber=${partNumber}`, { method:'POST', body: chunk })
             const d = await res.json()
             if (!res.ok || !d.etag) throw new Error('PUT ' + res.status)
             etag = d.etag
           } catch (err) {
-            const wait = Math.min(30000, 2000 * attempt)
-            setStatus(`Part ${partNumber} failed. Retrying in ${wait/1000}s...`)
+            if (attempt >= 3) {
+              setStatus(`Upload stopped: Part ${partNumber} failed 3 times. This upload has expired. Tap "Upload & Get Highlight" to start a fresh upload. Do NOT tap Resume Upload.`)
+              // Clear dead uploadId so Resume cannot restart it again
+              ref.current.uploadId = ''
+              ref.current.key = ''
+              return
+            }
+            const wait = Math.min(10000, 2000 * attempt)
+            setStatus(`Part ${partNumber} failed. Retrying in ${wait/1000}s... (try ${attempt}/3)`)
             await new Promise(r => setTimeout(r, wait))
           }
         }
+        if (!etag) return
         parts.push({ ETag: etag, PartNumber: partNumber })
         ref.current.uploadedParts = parts
         ref.current.nextPart = i + 1
@@ -110,12 +119,25 @@ export default function Home() {
     } catch (e) { setStatus('ERROR: ' + e.message) }
   }
 
-  function handlePause() { ref.current.paused = true }
+  function handlePause() {
+    if (!ref.current.uploadId) {
+      setStatus('No upload running to pause.')
+      return
+    }
+    ref.current.paused = true
+    setStatus('Pausing Upload...')
+  }
+
+  // FIX: Guarded Resume - never restarts a dead/expired upload
   function handleResume() {
+    if (!ref.current.uploadId || !ref.current.key) {
+      setStatus('No upload to resume. If Generate failed, tap Generate Highlight again - not Resume Upload.')
+      return
+    }
     const workingFile = getWorkingFile()
     if (!workingFile) return
     ref.current.paused = false
-    setStatus('Resuming...')
+    setStatus('Resuming Upload...')
     uploadParts(workingFile, ref.current.uploadId, ref.current.key, ref.current.nextPart || 0, ref.current.uploadedParts || [])
   }
 
@@ -150,7 +172,7 @@ export default function Home() {
     } finally { clearTimeout(t) }
   }
 
-  async function transcribeOneChunk(audioBuffer, start, duration, attempt) {
+  async function transcribeOneChunk(audioBuffer, start, duration) {
     const wav = audioBufferToWav(audioBuffer, start, Math.min(start + 30, duration))
     if (!wav || wav.size < 1000) throw new Error('Audio too small')
     const res = await fetchWithTimeout(`${WORKER}/transcribe`, { method: 'POST', body: wav }, 25000)
@@ -161,6 +183,66 @@ export default function Home() {
     return text
   }
 
+  // FALLBACK for big files: extract audio via video player in 5-min pieces, 2x speed, low memory.
+  // No whole-file decode, so no OOM.
+  async function transcribeViaVideo(fileCopy, duration, setStatusFn) {
+    const video = document.createElement('video')
+    video.muted = false
+    video.playsInline = true
+    video.preload = 'auto'
+    video.src = URL.createObjectURL(fileCopy)
+    video.style.position = 'fixed'; video.style.left = '10px'; video.style.bottom = '10px'; video.style.width = '160px'; video.style.zIndex = '9999'; video.style.background = 'black'
+    document.body.appendChild(video)
+    await new Promise((res) => { video.onloadedmetadata = res; setTimeout(res, 5000) })
+    const stream = video.captureStream()
+    const audioTracks = stream.getAudioTracks()
+    if (!audioTracks.length) { video.remove(); throw new Error('No audio track found') }
+    const audioOnly = new MediaStream(audioTracks)
+    const results = []
+    let skipped = 0
+    const SEG = 300 // 5 mins per extraction
+    const totalSegs = Math.ceil(duration / SEG)
+    for (let s = 0; s < totalSegs; s++) {
+      const segStart = s * SEG
+      const segEnd = Math.min(segStart + SEG, duration)
+      setStatusFn(`Extracting audio ${s+1}/${totalSegs} (${Math.round(segStart/60)}min)... at 2x speed, low memory.`)
+      video.currentTime = segStart
+      await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
+      video.playbackRate = 2
+      try { await video.play() } catch { video.muted = true; await video.play(); setTimeout(() => { video.muted = false }, 500) }
+      const rec = new MediaRecorder(audioOnly, { mimeType: 'audio/webm' })
+      const chunks = []
+      rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data) }
+      const stopped = new Promise(r => rec.onstop = r)
+      rec.start(250)
+      const playTimeMs = ((segEnd - segStart) / 2) * 1000
+      await new Promise(r => setTimeout(r, playTimeMs + 500))
+      try { video.pause() } catch {}
+      rec.stop()
+      await stopped
+      const blob = new Blob(chunks, { type: 'audio/webm' })
+      let text = ''
+      let ok = false
+      for (let attempt = 0; attempt < 2 && !ok; attempt++) {
+        try {
+          setStatusFn(`Transcribing ${s+1}/${totalSegs} (${Math.round(segStart/60)}min)...`)
+          const res = await fetchWithTimeout(`${WORKER}/transcribe`, { method: 'POST', body: blob }, 60000)
+          const tData = await res.json()
+          if (tData.error) throw new Error('Whisper: ' + tData.error)
+          text = tData.text || tData.result?.text || ''
+          ok = true
+        } catch (e) {
+          if (attempt === 1) skipped++
+          else await new Promise(r => setTimeout(r, 1000))
+        }
+      }
+      results.push(`\n[${segStart}s-${segEnd}s] ${text}`)
+      setTranscriptPreview(results.join('').slice(-400))
+    }
+    try { video.remove() } catch {}
+    return { transcript: results.join(''), skipped }
+  }
+
   async function generateHighlight() {
     const workingFile = getWorkingFile()
     if (!workingFile) return alert('Choose a video first')
@@ -168,44 +250,64 @@ export default function Home() {
       setHighlightUrl(null)
       setReadyClips(null)
       const fileCopy = workingFile
-      setStatus('Step 1/3: Decoding audio FAST...')
-      const arrayBuf = await fileCopy.arrayBuffer()
-      const audioCtx = new (window.AudioContext || window.webkitAudioContext)()
-      const audioBuffer = await audioCtx.decodeAudioData(arrayBuf.slice(0))
-      const duration = audioBuffer.duration || 60
+      const tmpVideo = document.createElement('video')
+      tmpVideo.preload = 'metadata'
+      tmpVideo.src = URL.createObjectURL(fileCopy)
+      const duration = await new Promise((res) => { tmpVideo.onloadedmetadata = () => res(tmpVideo.duration || 60); setTimeout(() => res(tmpVideo.duration || 60), 5000) })
+      try { URL.revokeObjectURL(tmpVideo.src) } catch {}
       const totalMins = Math.round(duration / 60)
       ref.current.duration = duration
       ref.current.totalMins = totalMins
-      setStatus(`Decoded ${totalMins} mins! Step 2/3: Transcribing (3 at a time, faster)...`)
-
-      // FIX 1: Transcribe 3 chunks in parallel instead of 1-by-1
-      const totalChunks = Math.ceil(duration / 30)
-      const results = new Array(totalChunks).fill('')
+      let transcript = ''
       let skipped = 0
-      let done = 0
-      const CONCURRENCY = 3
-      for (let batchStart = 0; batchStart < totalChunks; batchStart += CONCURRENCY) {
-        const batch = []
-        for (let k = 0; k < CONCURRENCY && batchStart + k < totalChunks; k++) {
-          const idx = batchStart + k
-          const start = idx * 30
-          batch.push((async () => {
-            let text = ''
-            let ok = false
-            for (let attempt = 0; attempt < 2 && !ok; attempt++) {
-              try { text = await transcribeOneChunk(audioBuffer, start, duration, attempt); ok = true }
-              catch (e) { if (attempt === 1) { skipped++ } else { await new Promise(r => setTimeout(r, 800)) } }
-            }
-            results[idx] = ok ? `\n[${start}s-${start+30}s] ${text}` : ''
-            done++
-            setStatus(`Transcribing ${done}/${totalChunks} (${Math.round((done/totalChunks)*100)}% - 3 at a time)...`)
-            setTranscriptPreview(results.slice(0, idx + 1).join('').slice(-400))
-          })())
+      let usedFallback = false
+      try {
+        setStatus(`Step 1/3: Decoding audio FAST (${totalMins} mins)...`)
+        const arrayBuf = await fileCopy.arrayBuffer()
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)()
+        let audioBuffer
+        try {
+          audioBuffer = await audioCtx.decodeAudioData(arrayBuf)
+        } catch (decodeErr) {
+          try { audioCtx.close() } catch {}
+          throw decodeErr
         }
-        await Promise.all(batch)
+        const dur = audioBuffer.duration || duration
+        setStatus(`Decoded ${totalMins} mins! Step 2/3: Transcribing (3 at a time)...`)
+        const totalChunks = Math.ceil(dur / 30)
+        const results = new Array(totalChunks).fill('')
+        let done = 0
+        const CONCURRENCY = 3
+        for (let batchStart = 0; batchStart < totalChunks; batchStart += CONCURRENCY) {
+          const batch = []
+          for (let k = 0; k < CONCURRENCY && batchStart + k < totalChunks; k++) {
+            const idx = batchStart + k
+            const start = idx * 30
+            batch.push((async () => {
+              let text = ''
+              let ok = false
+              for (let attempt = 0; attempt < 2 && !ok; attempt++) {
+                try { text = await transcribeOneChunk(audioBuffer, start, dur); ok = true }
+                catch (e) { if (attempt === 1) { skipped++ } else { await new Promise(r => setTimeout(r, 800)) } }
+              }
+              results[idx] = ok ? `\n[${start}s-${start+30}s] ${text}` : ''
+              done++
+              setStatus(`Transcribing ${done}/${totalChunks} (${Math.round((done/totalChunks)*100)}% - 3 at a time)...`)
+              setTranscriptPreview(results.slice(0, idx + 1).join('').slice(-400))
+            })())
+          }
+          await Promise.all(batch)
+        }
+        try { audioCtx.close() } catch {}
+        transcript = results.join('')
+      } catch (e) {
+        console.log('Decode failed, using fallback', e.message)
+        usedFallback = true
+        setStatus(`Decode too big for phone memory (${totalMins} mins). Switching to low-memory mode...`)
+        const fb = await transcribeViaVideo(fileCopy, duration, (s) => setStatus(s))
+        transcript = fb.transcript
+        skipped = fb.skipped
       }
-      try { audioCtx.close() } catch {}
-      const transcript = results.join('')
       if (!transcript.trim()) throw new Error('No audio could be transcribed')
       setStatus('Step 3/3: Picking best moments...')
       const shortTranscript = transcript.slice(0, 12000)
@@ -234,7 +336,7 @@ export default function Home() {
       }
       ref.current.skipped = skipped
       setReadyClips(clips)
-      setStatus(`AI picked ${clips.length} clips. Now TAP the green Record button below - that tap unlocks video playback.`)
+      setStatus(`AI picked ${clips.length} clips${usedFallback ? ' (low-memory mode)' : ''}. Now TAP the green Record button below.`)
     } catch (e) {
       setStatus('Highlight ERROR: ' + (e?.message || String(e)))
       console.error(e)
@@ -257,13 +359,11 @@ export default function Home() {
       video.style.position = 'fixed'; video.style.left = '10px'; video.style.bottom = '10px'; video.style.width = '200px'; video.style.zIndex = '9999'; video.style.background = 'black'
       document.body.appendChild(video)
       await new Promise((res) => { video.onloadedmetadata = res; setTimeout(res, 5000) })
-
       const stream = video.captureStream()
       const rec = new MediaRecorder(stream, { mimeType: 'video/webm', videoBitsPerSecond: 2500000 })
       const outChunks = []
       rec.ondataavailable = e => { if (e.data.size) outChunks.push(e.data) }
       const stopped = new Promise(r => rec.onstop = r)
-
       video.currentTime = clips[0].start
       await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
       try { await video.play() } catch { video.muted = true; await video.play(); setTimeout(() => { video.muted = false }, 500) }
@@ -276,7 +376,6 @@ export default function Home() {
       }
       await new Promise(r => setTimeout(r, 300))
       rec.start(250)
-
       for (let i = 0; i < clips.length; i++) {
         const c = clips[i]
         const clipLen = c.end - c.start
@@ -285,8 +384,6 @@ export default function Home() {
           video.currentTime = c.start
           await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
           if (video.paused) { try { await video.play() } catch {} }
-          // FIX 2: Wait until video REALLY moves past start before counting this clip.
-          // This stops counting buffering time as video time, so audio stops running ahead at the end.
           const settleStart = Date.now()
           while (video.currentTime < c.start + 0.3 && Date.now() - settleStart < 2000) {
             await new Promise(r => setTimeout(r, 100))
@@ -322,13 +419,13 @@ export default function Home() {
     <div style={{ maxWidth:500, margin:'40px auto', padding:20, fontFamily:'sans-serif' }}>
       <h1>VideoHighlighter 🎬</h1>
       <p>Upload a 2hr video. Get a 30s - 3min highlight.</p>
-      <p style={{ fontSize:13, color:'#555' }}>2 taps: 1) Generate picks clips (3x faster), 2) Record records them.</p>
+      <p style={{ fontSize:13, color:'#555' }}>2 taps: 1) Generate picks clips (3x faster), 2) Record records them. Big files use low-memory mode.</p>
       <input type="file" accept="video/*" onChange={handleFileSelect} />
       {file && <p style={{fontSize:14}}>Selected: {file.name} - {formatSize(file.size)}</p>}
       <br/>
       <button onClick={handleUpload} style={{ padding:'12px 20px', background:'black', color:'white', borderRadius:8, border:'none', marginRight:8 }}>Upload & Get Highlight</button>
-      <button onClick={handlePause} style={{ padding:'12px 16px', background:'#eee', borderRadius:8, border:'none', marginRight:8 }}>Pause</button>
-      <button onClick={handleResume} style={{ padding:'12px 16px', background:'#0a7', color:'white', borderRadius:8, border:'none' }}>Resume</button>
+      <button onClick={handlePause} style={{ padding:'12px 16px', background:'#eee', borderRadius:8, border:'none', marginRight:8 }}>Pause Upload</button>
+      <button onClick={handleResume} style={{ padding:'12px 16px', background:'#0a7', color:'white', borderRadius:8, border:'none' }}>Resume Upload</button>
       <br/><br/>
       <button onClick={generateHighlight} style={{ padding:'14px 20px', background:'#6a0dad', color:'white', borderRadius:8, border:'none', width:'100%', fontSize:16, fontWeight:'bold' }}>Generate Highlight ✨</button>
       {readyClips && (
