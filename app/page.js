@@ -150,7 +150,17 @@ export default function Home() {
     } finally { clearTimeout(t) }
   }
 
-  // STEP 1: Transcribe + pick clips ONLY. No recording here.
+  async function transcribeOneChunk(audioBuffer, start, duration, attempt) {
+    const wav = audioBufferToWav(audioBuffer, start, Math.min(start + 30, duration))
+    if (!wav || wav.size < 1000) throw new Error('Audio too small')
+    const res = await fetchWithTimeout(`${WORKER}/transcribe`, { method: 'POST', body: wav }, 25000)
+    const tData = await res.json()
+    if (tData.error) throw new Error('Whisper: ' + tData.error)
+    let text = tData.text || tData.result?.text || ''
+    if (text.length > 50 && new Set(text.split(' ')).size < 3) text = '[unclear audio]'
+    return text
+  }
+
   async function generateHighlight() {
     const workingFile = getWorkingFile()
     if (!workingFile) return alert('Choose a video first')
@@ -166,39 +176,36 @@ export default function Home() {
       const totalMins = Math.round(duration / 60)
       ref.current.duration = duration
       ref.current.totalMins = totalMins
-      setStatus(`Decoded ${totalMins} mins! Step 2/3: Transcribing...`)
+      setStatus(`Decoded ${totalMins} mins! Step 2/3: Transcribing (3 at a time, faster)...`)
 
-      let transcript = ''
-      const CHUNK_SEC = 30
-      const totalChunks = Math.ceil(duration / CHUNK_SEC)
+      // FIX 1: Transcribe 3 chunks in parallel instead of 1-by-1
+      const totalChunks = Math.ceil(duration / 30)
+      const results = new Array(totalChunks).fill('')
       let skipped = 0
-      for (let i = 0; i < totalChunks; i++) {
-        const start = i * CHUNK_SEC
-        let text = ''
-        let ok = false
-        for (let attempt = 0; attempt < 2 && !ok; attempt++) {
-          try {
-            setStatus(`Transcribing ${i+1}/${totalChunks} (${Math.round(start/60)}min / ${totalMins}min) try ${attempt+1}...`)
-            const wav = audioBufferToWav(audioBuffer, start, Math.min(start + CHUNK_SEC, duration))
-            if (!wav || wav.size < 1000) throw new Error('Audio too small')
-            const res = await fetchWithTimeout(`${WORKER}/transcribe`, { method: 'POST', body: wav }, 25000)
-            const tData = await res.json()
-            if (tData.error) throw new Error('Whisper: ' + tData.error)
-            text = tData.text || tData.result?.text || ''
-            if (text.length > 50 && new Set(text.split(' ')).size < 3) text = '[unclear audio]'
-            ok = true
-          } catch (err) {
-            console.log('Chunk failed', err.message)
-            if (attempt === 1) { skipped++; await new Promise(r => setTimeout(r, 500)) }
-            else { await new Promise(r => setTimeout(r, 1000)) }
-          }
+      let done = 0
+      const CONCURRENCY = 3
+      for (let batchStart = 0; batchStart < totalChunks; batchStart += CONCURRENCY) {
+        const batch = []
+        for (let k = 0; k < CONCURRENCY && batchStart + k < totalChunks; k++) {
+          const idx = batchStart + k
+          const start = idx * 30
+          batch.push((async () => {
+            let text = ''
+            let ok = false
+            for (let attempt = 0; attempt < 2 && !ok; attempt++) {
+              try { text = await transcribeOneChunk(audioBuffer, start, duration, attempt); ok = true }
+              catch (e) { if (attempt === 1) { skipped++ } else { await new Promise(r => setTimeout(r, 800)) } }
+            }
+            results[idx] = ok ? `\n[${start}s-${start+30}s] ${text}` : ''
+            done++
+            setStatus(`Transcribing ${done}/${totalChunks} (${Math.round((done/totalChunks)*100)}% - 3 at a time)...`)
+            setTranscriptPreview(results.slice(0, idx + 1).join('').slice(-400))
+          })())
         }
-        if (ok) {
-          transcript += `\n[${start}s-${start+CHUNK_SEC}s] ${text}`
-          setTranscriptPreview(transcript.slice(-400))
-        }
+        await Promise.all(batch)
       }
       try { audioCtx.close() } catch {}
+      const transcript = results.join('')
       if (!transcript.trim()) throw new Error('No audio could be transcribed')
       setStatus('Step 3/3: Picking best moments...')
       const shortTranscript = transcript.slice(0, 12000)
@@ -234,7 +241,6 @@ export default function Home() {
     }
   }
 
-  // STEP 2: Called DIRECTLY from your tap - so Chrome MUST allow video.play(). No frozen picture.
   async function recordHighlightNow() {
     const clips = readyClips
     const fileCopy = getWorkingFile()
@@ -243,7 +249,6 @@ export default function Home() {
       setHighlightUrl(null)
       setStatus('Recording ONE file... Watch the small video at bottom-left - it should be MOVING now.')
       const video = document.createElement('video')
-      // This play() is inside YOUR tap, so it is allowed
       video.muted = false
       video.playsInline = true
       video.preload = 'auto'
@@ -261,15 +266,7 @@ export default function Home() {
 
       video.currentTime = clips[0].start
       await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
-      // Direct from tap - if this fails, tell user instead of silently recording a frozen video
-      try {
-        await video.play()
-      } catch (playErr) {
-        video.muted = true
-        await video.play()
-        setTimeout(() => { video.muted = false }, 500)
-      }
-      // VERIFY it is really playing - if currentTime does not move in 1s, stop and tell user
+      try { await video.play() } catch { video.muted = true; await video.play(); setTimeout(() => { video.muted = false }, 500) }
       const t0 = video.currentTime
       await new Promise(r => setTimeout(r, 1000))
       if (video.paused || video.currentTime === t0) {
@@ -284,12 +281,19 @@ export default function Home() {
         const c = clips[i]
         const clipLen = c.end - c.start
         if (i > 0) {
-          setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)... Small video should be MOVING.`)
+          setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)...`)
           video.currentTime = c.start
           await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
           if (video.paused) { try { await video.play() } catch {} }
+          // FIX 2: Wait until video REALLY moves past start before counting this clip.
+          // This stops counting buffering time as video time, so audio stops running ahead at the end.
+          const settleStart = Date.now()
+          while (video.currentTime < c.start + 0.3 && Date.now() - settleStart < 2000) {
+            await new Promise(r => setTimeout(r, 100))
+          }
+          await new Promise(r => setTimeout(r, 200))
         } else {
-          setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)... Small video should be MOVING.`)
+          setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)...`)
         }
         await new Promise(r => {
           const startedAt = Date.now()
@@ -318,7 +322,7 @@ export default function Home() {
     <div style={{ maxWidth:500, margin:'40px auto', padding:20, fontFamily:'sans-serif' }}>
       <h1>VideoHighlighter 🎬</h1>
       <p>Upload a 2hr video. Get a 30s - 3min highlight.</p>
-      <p style={{ fontSize:13, color:'#555' }}>2 taps: 1) Generate picks clips, 2) Record records them - the 2nd tap unlocks playback.</p>
+      <p style={{ fontSize:13, color:'#555' }}>2 taps: 1) Generate picks clips (3x faster), 2) Record records them.</p>
       <input type="file" accept="video/*" onChange={handleFileSelect} />
       {file && <p style={{fontSize:14}}>Selected: {file.name} - {formatSize(file.size)}</p>}
       <br/>
