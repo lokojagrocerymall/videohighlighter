@@ -21,7 +21,6 @@ export default function Home() {
     return (b/1024/1024).toFixed(1)+' MB'
   }
 
-  // MP4: try native MP4 recording first, fallback to WebM
   function getRecorderMime() {
     const candidates = [
       'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
@@ -477,7 +476,7 @@ export default function Home() {
     }
   }
 
-  // MP4 CONVERSION: WebM -> MP4 in browser, only if native MP4 recording was not available
+  // FIX: Load ffmpeg at RUNTIME only - Webpack must not see the https:// URL at build time
   async function convertToMp4() {
     const srcBlob = highlightBlob
     if (!srcBlob) return alert('Record a highlight first')
@@ -485,13 +484,13 @@ export default function Home() {
     try {
       setConverting(true)
       setStatus('Converting to MP4... Loading converter (one time, ~30s). Do not leave this page.')
-      // Load ffmpeg.wasm from CDN dynamically
-      const { createFFmpeg, fetchFile } = await import('https://unpkg.com/@ffmpeg/ffmpeg@0.12.15/dist/esm/index.js')
+      // This Function trick hides the URL from Webpack / Next.js build
+      const loadFfmpeg = new Function('return import("https://unpkg.com/@ffmpeg/ffmpeg@0.12.15/dist/esm/index.js")')
+      const { createFFmpeg, fetchFile } = await loadFfmpeg()
       const ffmpeg = createFFmpeg({ log: false })
       await ffmpeg.load()
       setStatus('Converting to MP4... Encoding, please wait 1-2 mins for a 2-3 min highlight.')
       await ffmpeg.writeFile('input.webm', await fetchFile(srcBlob))
-      // Re-encode to H.264 + AAC for maximum compatibility (WhatsApp / Gallery / TikTok)
       await ffmpeg.exec(['-i', 'input.webm', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', 'highlight.mp4'])
       const data = await ffmpeg.readFile('highlight.mp4')
       const mp4Blob = new Blob([data.buffer], { type: 'video/mp4' })
