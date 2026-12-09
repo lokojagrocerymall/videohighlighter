@@ -219,7 +219,7 @@ export default function Home() {
         ].filter(c => c.end <= duration)
         if (!clips.length) clips = [{ start: 0, end: Math.min(20, duration) }]
       }
-      setStatus(`AI picked ${clips.length} clips. Recording ONE file, audio delayed to match video...`)
+      setStatus(`AI picked ${clips.length} clips. Recording ONE file...`)
 
       const video = document.createElement('video')
       video.muted = false
@@ -231,27 +231,13 @@ export default function Home() {
       document.body.appendChild(video)
       await new Promise((res) => { video.onloadedmetadata = res; setTimeout(res, 5000) })
 
-      // ONE FILE, AUDIO DELAY FIX:
-      // Video lags ~0.4s on every seek, audio does not. So we delay audio by 0.4s * clipIndex.
-      // Clip 1: 0s delay, Clip 2: 0.4s, Clip 3: 0.8s. Audio waits for video.
-      const rawStream = video.captureStream()
-      const videoTrack = rawStream.getVideoTracks()[0]
-      const audioTrack = rawStream.getAudioTracks()[0]
-      const mixCtx = new (window.AudioContext || window.webkitAudioContext)()
-      const src = mixCtx.createMediaStreamSource(new MediaStream([audioTrack]))
-      const delayNode = mixCtx.createDelay(2.0)
-      delayNode.delayTime.value = 0
-      const dest = mixCtx.createMediaStreamDestination()
-      src.connect(delayNode)
-      delayNode.connect(dest)
-      const mixed = new MediaStream([videoTrack, ...dest.stream.getAudioTracks()])
-
-      const rec = new MediaRecorder(mixed, { mimeType: 'video/webm', videoBitsPerSecond: 2500000 })
+      // SIMPLE, WORKING: direct captureStream. No AudioContext, no delay, no pause/resume, no FFmpeg.
+      const stream = video.captureStream()
+      const rec = new MediaRecorder(stream, { mimeType: 'video/webm', videoBitsPerSecond: 2500000 })
       const outChunks = []
       rec.ondataavailable = e => { if (e.data.size) outChunks.push(e.data) }
       const stopped = new Promise(r => rec.onstop = r)
 
-      // No pause/resume. One continuous recording, just jumps.
       video.muted = false
       video.currentTime = clips[0].start
       await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
@@ -267,9 +253,7 @@ export default function Home() {
         const c = clips[i]
         const clipLen = c.end - c.start
         if (i > 0) {
-          setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)... Audio delayed ${(0.4*i).toFixed(1)}s to match video.`)
-          // Increase audio delay BEFORE the jump, so new clip's audio waits for its video
-          try { delayNode.delayTime.setTargetAtTime(0.4 * i, mixCtx.currentTime, 0.05) } catch { delayNode.delayTime.value = 0.4 * i }
+          setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)...`)
           video.currentTime = c.start
           await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
           if (video.paused) { try { await video.play() } catch {} }
@@ -289,10 +273,10 @@ export default function Home() {
       }
       rec.stop()
       await stopped
-      try { video.pause(); video.remove(); await mixCtx.close() } catch {}
+      try { video.pause(); video.remove() } catch {}
       const url = URL.createObjectURL(new Blob(outChunks, { type: 'video/webm' }))
       setHighlightUrl(url)
-      setStatus(`Done! ONE highlight file - ${clips.length} clips, audio delayed to match video. Skipped ${skipped} bad chunks.`)
+      setStatus(`Done! ONE highlight file - ${clips.length} clips. Skipped ${skipped} bad chunks.`)
     } catch (e) {
       setStatus('Highlight ERROR: ' + (e?.message || String(e)))
       console.error(e)
@@ -303,7 +287,7 @@ export default function Home() {
     <div style={{ maxWidth:500, margin:'40px auto', padding:20, fontFamily:'sans-serif' }}>
       <h1>VideoHighlighter 🎬</h1>
       <p>Upload a 2hr video. Get a 30s - 3min highlight.</p>
-      <p style={{ fontSize:13, color:'#555' }}>One file, audio delayed to match video. No CapCut needed.</p>
+      <p style={{ fontSize:13, color:'#555' }}>One file. Simple recording that plays.</p>
       <input type="file" accept="video/*" onChange={handleFileSelect} />
       {file && <p style={{fontSize:14}}>Selected: {file.name} - {formatSize(file.size)}</p>}
       <br/>
