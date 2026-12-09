@@ -188,69 +188,43 @@ export default function Home() {
         ].filter(c => c.end <= duration)
         if (!clips.length) clips = [{ start: 0, end: Math.min(20, duration) }]
       }
-      setStatus(`AI picked ${clips.length} clips. Recording in sync...`)
+      setStatus(`AI picked ${clips.length} clips. Loading FFmpeg (one-time, ~30s)...`)
 
-      const video = document.createElement('video')
-      video.muted = false
-      video.playsInline = true
-      video.preload = 'auto'
-      video.controls = true
-      video.src = URL.createObjectURL(fileCopy)
-      video.style.position = 'fixed'; video.style.left = '10px'; video.style.bottom = '10px'; video.style.width = '200px'; video.style.zIndex = '9999'; video.style.background = 'black'
-      document.body.appendChild(video)
-      await new Promise((res) => { video.onloadedmetadata = res; setTimeout(res, 5000) })
+      // --- FFmpeg CUT MODE: no re-recording, perfect sync, outputs .mp4 ---
+      const { FFmpeg } = await import('https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.15/+esm')
+      const { fetchFile } = await import('https://cdn.jsdelivr.net/npm/@ffmpeg/util@0.12.2/+esm')
+      const ffmpeg = new FFmpeg()
+      ffmpeg.on('log', ({ message }) => console.log(message))
+      await ffmpeg.load({
+        coreURL: 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm/ffmpeg-core.js',
+        wasmURL: 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm/ffmpeg-core.wasm',
+      })
+      setStatus(`FFmpeg ready. Cutting ${clips.length} clips with perfect sync...`)
+      await ffmpeg.writeFile('input.mp4', await fetchFile(fileCopy))
 
-      const stream = video.captureStream()
-      const rec = new MediaRecorder(stream, { mimeType: 'video/webm', videoBitsPerSecond: 2500000 })
-      const outChunks = []
-      rec.ondataavailable = e => { if (e.data.size) outChunks.push(e.data) }
-      const stopped = new Promise(r => rec.onstop = r)
-
-      // FIX SYNC: Start recorder BEFORE playing, never pause between clips.
-      // Seeking while playing keeps audio + video timestamps continuous.
-      video.muted = false
-      video.currentTime = clips[0].start
-      await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
-      try { await video.play() } catch {
-        video.muted = true
-        try { await video.play() } catch {}
-        setTimeout(() => { video.muted = false }, 500)
-      }
-      // Small delay so first frame is in the recorder before we start counting
-      await new Promise(r => setTimeout(r, 300))
-      rec.start(250)
-
+      // Cut each clip exactly, with -c copy (no re-encode = no drift)
+      const clipFiles = []
       for (let i = 0; i < clips.length; i++) {
         const c = clips[i]
-        const clipLen = c.end - c.start
-        if (i > 0) {
-          setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)... Jumping to next clip, no pause.`)
-          // Jump while STILL playing - no pause, no gap
-          video.currentTime = c.start
-          await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
-          if (video.paused) {
-            try { await video.play() } catch {}
-          }
-        } else {
-          setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)...`)
-        }
-        await new Promise(r => {
-          const startedAt = Date.now()
-          const maxWait = (clipLen + 8) * 1000
-          const check = () => {
-            if (video.currentTime >= c.end || video.ended) { r() }
-            else if (Date.now() - startedAt > maxWait) { r() }
-            else setTimeout(check, 200)
-          }
-          check()
-        })
+        const dur = Math.max(1, c.end - c.start)
+        const outName = `clip${i}.mp4`
+        setStatus(`Cutting clip ${i+1}/${clips.length} (${Math.round(c.start)}s, ${Math.round(dur)}s)...`)
+        // -ss BEFORE -i = fast accurate seek, -c copy = original audio+video untouched
+        await ffmpeg.exec(['-ss', String(c.start), '-i', 'input.mp4', '-t', String(dur), '-c', 'copy', '-avoid_negative_ts', 'make_zero', outName])
+        clipFiles.push(outName)
       }
-      rec.stop()
-      await stopped
-      try { video.pause(); video.remove() } catch {}
-      const url = URL.createObjectURL(new Blob(outChunks, { type: 'video/webm' }))
+
+      // Join with concat demuxer
+      const listContent = clipFiles.map(f => `file '${f}'`).join('\n')
+      await ffmpeg.writeFile('list.txt', new TextEncoder().encode(listContent))
+      setStatus('Joining clips into highlight.mp4...')
+      await ffmpeg.exec(['-f', 'concat', '-safe', '0', '-i', 'list.txt', '-c', 'copy', 'highlight.mp4'])
+
+      const data = await ffmpeg.readFile('highlight.mp4')
+      const url = URL.createObjectURL(new Blob([data.buffer], { type: 'video/mp4' }))
       setHighlightUrl(url)
-      setStatus(`Done! Highlight ready - ${clips.length} clips from full ${totalMins}min video. Skipped ${skipped} bad chunks. Watch below.`)
+      setStatus(`Done! Highlight ready - ${clips.length} clips, perfect sync, .mp4. Skipped ${skipped} bad chunks.`)
+      try { await ffmpeg.terminate() } catch {}
     } catch (e) {
       setStatus('Highlight ERROR: ' + (e?.message || String(e)))
       console.error(e)
@@ -261,7 +235,7 @@ export default function Home() {
     <div style={{ maxWidth:500, margin:'40px auto', padding:20, fontFamily:'sans-serif' }}>
       <h1>VideoHighlighter 🎬</h1>
       <p>Upload a 2hr video. Get a 30s - 3min highlight.</p>
-      <p style={{ fontSize:13, color:'#555' }}>Fast mode: decodes audio without playing. Works on mobile.</p>
+      <p style={{ fontSize:13, color:'#555' }}>Fast mode: decodes audio without playing. FFmpeg cut = perfect sync + .mp4.</p>
       <input type="file" accept="video/*" onChange={e=>{ setFile(e.target.files[0]); setProgress(0); setStatus(''); setHighlightUrl(null) }} />
       {file && <p style={{fontSize:14}}>Selected: {file.name} - {formatSize(file.size)}</p>}
       <br/>
@@ -280,7 +254,7 @@ export default function Home() {
           <h3>Your Highlight:</h3>
           <video src={highlightUrl} controls style={{width:'100%', borderRadius:10}} />
           <br/>
-          <a href={highlightUrl} download="highlight.webm" style={{display:'inline-block', marginTop:10, padding:'12px 20px', background:'black', color:'white', borderRadius:8, textDecoration:'none'}}>Download Highlight ⬇️</a>
+          <a href={highlightUrl} download="highlight.mp4" style={{display:'inline-block', marginTop:10, padding:'12px 20px', background:'black', color:'white', borderRadius:8, textDecoration:'none'}}>Download Highlight ⬇️</a>
         </div>
       )}
     </div>
