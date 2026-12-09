@@ -9,7 +9,8 @@ export default function Home() {
   const [highlight, setHighlight] = useState(null)
   const [highlightUrl, setHighlightUrl] = useState(null)
   const [transcriptPreview, setTranscriptPreview] = useState('')
-  const ref = useRef({ paused: false, uploadedParts: [], uploadId: '', key: '', nextPart: 0, fileCopy: null, fileName: '' })
+  const [readyClips, setReadyClips] = useState(null)
+  const ref = useRef({ paused: false, uploadedParts: [], uploadId: '', key: '', nextPart: 0, fileCopy: null, fileName: '', duration: 0, totalMins: 0, skipped: 0 })
 
   function formatSize(b) {
     if (b >= 1024**3) return (b/1024**3).toFixed(2)+' GB'
@@ -23,6 +24,7 @@ export default function Home() {
     setProgress(0)
     setStatus('')
     setHighlightUrl(null)
+    setReadyClips(null)
     setStatus('Locking file in... do not leave this page.')
     try {
       const buf = await picked.arrayBuffer()
@@ -148,11 +150,13 @@ export default function Home() {
     } finally { clearTimeout(t) }
   }
 
+  // STEP 1: Transcribe + pick clips ONLY. No recording here.
   async function generateHighlight() {
     const workingFile = getWorkingFile()
     if (!workingFile) return alert('Choose a video first')
     try {
       setHighlightUrl(null)
+      setReadyClips(null)
       const fileCopy = workingFile
       setStatus('Step 1/3: Decoding audio FAST...')
       const arrayBuf = await fileCopy.arrayBuffer()
@@ -160,6 +164,8 @@ export default function Home() {
       const audioBuffer = await audioCtx.decodeAudioData(arrayBuf.slice(0))
       const duration = audioBuffer.duration || 60
       const totalMins = Math.round(duration / 60)
+      ref.current.duration = duration
+      ref.current.totalMins = totalMins
       setStatus(`Decoded ${totalMins} mins! Step 2/3: Transcribing...`)
 
       let transcript = ''
@@ -219,9 +225,25 @@ export default function Home() {
         ].filter(c => c.end <= duration)
         if (!clips.length) clips = [{ start: 0, end: Math.min(20, duration) }]
       }
-      setStatus(`AI picked ${clips.length} clips. Recording ONE file...`)
+      ref.current.skipped = skipped
+      setReadyClips(clips)
+      setStatus(`AI picked ${clips.length} clips. Now TAP the green Record button below - that tap unlocks video playback.`)
+    } catch (e) {
+      setStatus('Highlight ERROR: ' + (e?.message || String(e)))
+      console.error(e)
+    }
+  }
 
+  // STEP 2: Called DIRECTLY from your tap - so Chrome MUST allow video.play(). No frozen picture.
+  async function recordHighlightNow() {
+    const clips = readyClips
+    const fileCopy = getWorkingFile()
+    if (!clips || !fileCopy) return alert('Tap Generate Highlight first')
+    try {
+      setHighlightUrl(null)
+      setStatus('Recording ONE file... Watch the small video at bottom-left - it should be MOVING now.')
       const video = document.createElement('video')
+      // This play() is inside YOUR tap, so it is allowed
       video.muted = false
       video.playsInline = true
       video.preload = 'auto'
@@ -231,34 +253,43 @@ export default function Home() {
       document.body.appendChild(video)
       await new Promise((res) => { video.onloadedmetadata = res; setTimeout(res, 5000) })
 
-      // SIMPLE, WORKING: direct captureStream. No AudioContext, no delay, no pause/resume, no FFmpeg.
       const stream = video.captureStream()
       const rec = new MediaRecorder(stream, { mimeType: 'video/webm', videoBitsPerSecond: 2500000 })
       const outChunks = []
       rec.ondataavailable = e => { if (e.data.size) outChunks.push(e.data) }
       const stopped = new Promise(r => rec.onstop = r)
 
-      video.muted = false
       video.currentTime = clips[0].start
       await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
-      try { await video.play() } catch {
+      // Direct from tap - if this fails, tell user instead of silently recording a frozen video
+      try {
+        await video.play()
+      } catch (playErr) {
         video.muted = true
-        try { await video.play() } catch {}
+        await video.play()
         setTimeout(() => { video.muted = false }, 500)
       }
-      await new Promise(r => setTimeout(r, 400))
+      // VERIFY it is really playing - if currentTime does not move in 1s, stop and tell user
+      const t0 = video.currentTime
+      await new Promise(r => setTimeout(r, 1000))
+      if (video.paused || video.currentTime === t0) {
+        try { video.remove() } catch {}
+        setStatus('Video is still blocked by Chrome. Tap the small video at bottom-left to PLAY it, then tap Record again.')
+        return
+      }
+      await new Promise(r => setTimeout(r, 300))
       rec.start(250)
 
       for (let i = 0; i < clips.length; i++) {
         const c = clips[i]
         const clipLen = c.end - c.start
         if (i > 0) {
-          setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)...`)
+          setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)... Small video should be MOVING.`)
           video.currentTime = c.start
           await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
           if (video.paused) { try { await video.play() } catch {} }
         } else {
-          setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)...`)
+          setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)... Small video should be MOVING.`)
         }
         await new Promise(r => {
           const startedAt = Date.now()
@@ -276,7 +307,7 @@ export default function Home() {
       try { video.pause(); video.remove() } catch {}
       const url = URL.createObjectURL(new Blob(outChunks, { type: 'video/webm' }))
       setHighlightUrl(url)
-      setStatus(`Done! ONE highlight file - ${clips.length} clips. Skipped ${skipped} bad chunks.`)
+      setStatus(`Done! ONE highlight file - ${clips.length} clips. Skipped ${ref.current.skipped || 0} bad chunks.`)
     } catch (e) {
       setStatus('Highlight ERROR: ' + (e?.message || String(e)))
       console.error(e)
@@ -287,7 +318,7 @@ export default function Home() {
     <div style={{ maxWidth:500, margin:'40px auto', padding:20, fontFamily:'sans-serif' }}>
       <h1>VideoHighlighter 🎬</h1>
       <p>Upload a 2hr video. Get a 30s - 3min highlight.</p>
-      <p style={{ fontSize:13, color:'#555' }}>One file. Simple recording that plays.</p>
+      <p style={{ fontSize:13, color:'#555' }}>2 taps: 1) Generate picks clips, 2) Record records them - the 2nd tap unlocks playback.</p>
       <input type="file" accept="video/*" onChange={handleFileSelect} />
       {file && <p style={{fontSize:14}}>Selected: {file.name} - {formatSize(file.size)}</p>}
       <br/>
@@ -296,6 +327,9 @@ export default function Home() {
       <button onClick={handleResume} style={{ padding:'12px 16px', background:'#0a7', color:'white', borderRadius:8, border:'none' }}>Resume</button>
       <br/><br/>
       <button onClick={generateHighlight} style={{ padding:'14px 20px', background:'#6a0dad', color:'white', borderRadius:8, border:'none', width:'100%', fontSize:16, fontWeight:'bold' }}>Generate Highlight ✨</button>
+      {readyClips && (
+        <button onClick={recordHighlightNow} style={{ padding:'16px 20px', background:'#0a7', color:'white', borderRadius:8, border:'none', width:'100%', fontSize:18, fontWeight:'bold', marginTop:10 }}>▶️ Record Highlight Now</button>
+      )}
       <p>{status}</p>
       {transcriptPreview && <p style={{fontSize:12, background:'#f5f5f5', padding:10, borderRadius:8}}>Transcript: {transcriptPreview}...</p>}
       {progress>0 && <div style={{background:'#eee', height:12, borderRadius:6}}><div style={{width:`${progress}%`, background:'black', height:12, borderRadius:6}} /></div>}
