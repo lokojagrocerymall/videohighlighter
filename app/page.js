@@ -9,18 +9,46 @@ export default function Home() {
   const [highlight, setHighlight] = useState(null)
   const [highlightUrl, setHighlightUrl] = useState(null)
   const [transcriptPreview, setTranscriptPreview] = useState('')
-  const ref = useRef({ paused: false, uploadedParts: [], uploadId: '', key: '', nextPart: 0 })
+  const ref = useRef({ paused: false, uploadedParts: [], uploadId: '', key: '', nextPart: 0, fileCopy: null, fileName: '' })
 
   function formatSize(b) {
     if (b >= 1024**3) return (b/1024**3).toFixed(2)+' GB'
     return (b/1024/1024).toFixed(1)+' MB'
   }
 
+  // FIX: Copy file IMMEDIATELY on pick, while permission is still fresh
+  async function handleFileSelect(e) {
+    const picked = e.target.files[0]
+    if (!picked) return
+    setFile(picked)
+    setProgress(0)
+    setStatus('')
+    setHighlightUrl(null)
+    setStatus('Locking file in... do not leave this page.')
+    try {
+      const buf = await picked.arrayBuffer()
+      const copy = new Blob([buf], { type: picked.type || 'video/mp4' })
+      ref.current.fileCopy = copy
+      ref.current.fileName = picked.name
+      setStatus('File locked in ✅ Ready. Tap Generate Highlight.')
+    } catch (err) {
+      ref.current.fileCopy = null
+      setStatus('Could not lock file. Pick it again from Gallery (not from Drive / Recent) and tap Generate right away. ' + err.message)
+    }
+  }
+
+  function getWorkingFile() {
+    // Use the locked-in copy if we have it, else the original
+    return ref.current.fileCopy || file
+  }
+
   async function handleUpload() {
-    if (!file) return alert('Choose a video first')
+    const workingFile = getWorkingFile()
+    if (!workingFile) return alert('Choose a video first')
     try {
       try { await navigator.wakeLock?.request('screen') } catch {}
-      const key = Date.now() + '-' + file.name.replace(/[^a-zA-Z0-9.-]/g,'_')
+      const name = ref.current.fileName || file?.name || 'video.mp4'
+      const key = Date.now() + '-' + name.replace(/[^a-zA-Z0-9.-]/g,'_')
       setStatus('Starting upload...')
       setProgress(0)
       const r = await fetch(`${WORKER}/start?key=${encodeURIComponent(key)}`, { method:'POST' })
@@ -29,8 +57,8 @@ export default function Home() {
         setStatus('ERROR: ' + (data.error || 'Start failed'))
         return
       }
-      ref.current = { paused:false, uploadedParts:[], uploadId: data.uploadId, key, nextPart: 0 }
-      await uploadParts(file, data.uploadId, key, 0, [])
+      ref.current = { ...ref.current, paused:false, uploadedParts:[], uploadId: data.uploadId, key, nextPart: 0 }
+      await uploadParts(workingFile, data.uploadId, key, 0, [])
     } catch (e) { setStatus('ERROR: ' + e.message) }
   }
 
@@ -84,10 +112,11 @@ export default function Home() {
 
   function handlePause() { ref.current.paused = true }
   function handleResume() {
-    if (!file) return
+    const workingFile = getWorkingFile()
+    if (!workingFile) return
     ref.current.paused = false
     setStatus('Resuming...')
-    uploadParts(file, ref.current.uploadId, ref.current.key, ref.current.nextPart || 0, ref.current.uploadedParts || [])
+    uploadParts(workingFile, ref.current.uploadId, ref.current.key, ref.current.nextPart || 0, ref.current.uploadedParts || [])
   }
 
   function audioBufferToWav(buffer, startSec, endSec) {
@@ -122,17 +151,12 @@ export default function Home() {
   }
 
   async function generateHighlight() {
-    if (!file) return alert('Choose a video first')
+    const workingFile = getWorkingFile()
+    if (!workingFile) return alert('Choose a video first')
     try {
       setHighlightUrl(null)
-      setStatus('Step 1/3: Copying file into memory so phone cannot lock it...')
-      let fileCopy
-      try {
-        const buf = await file.arrayBuffer()
-        fileCopy = new Blob([buf], { type: file.type || 'video/mp4' })
-      } catch (e) {
-        throw new Error('Phone lost the file. Please tap Choose File again and retry right away. ' + e.message)
-      }
+      // No more re-reading the original file - use the locked-in copy
+      const fileCopy = workingFile
       setStatus('Step 1/3: Decoding audio FAST...')
       const arrayBuf = await fileCopy.arrayBuffer()
       const audioCtx = new (window.AudioContext || window.webkitAudioContext)()
@@ -200,7 +224,6 @@ export default function Home() {
       }
       setStatus(`AI picked ${clips.length} clips. Recording...`)
 
-      // LAST WORKING METHOD: direct captureStream, no canvas, no FFmpeg, no pause between clips
       const video = document.createElement('video')
       video.muted = false
       video.playsInline = true
@@ -267,7 +290,7 @@ export default function Home() {
       <h1>VideoHighlighter 🎬</h1>
       <p>Upload a 2hr video. Get a 30s - 3min highlight.</p>
       <p style={{ fontSize:13, color:'#555' }}>Fast mode: decodes audio without playing. Works on mobile.</p>
-      <input type="file" accept="video/*" onChange={e=>{ setFile(e.target.files[0]); setProgress(0); setStatus(''); setHighlightUrl(null) }} />
+      <input type="file" accept="video/*" onChange={handleFileSelect} />
       {file && <p style={{fontSize:14}}>Selected: {file.name} - {formatSize(file.size)}</p>}
       <br/>
       <button onClick={handleUpload} style={{ padding:'12px 20px', background:'black', color:'white', borderRadius:8, border:'none', marginRight:8 }}>Upload & Get Highlight</button>
