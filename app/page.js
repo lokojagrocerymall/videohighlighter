@@ -133,50 +133,6 @@ export default function Home() {
     return all
   }
 
-  // Fallback: record each clip ISOLATED - fresh video + fresh recorder per clip, seek BEFORE recording
-  async function recordWithRecorder(fileCopy, clips, setStatus) {
-    const allChunks = []
-    for (let i = 0; i < clips.length; i++) {
-      const c = clips[i]
-      const clipLen = c.end - c.start
-      setStatus(`Fallback recording clip ${i+1}/${clips.length} (isolated, in sync)...`)
-      const video = document.createElement('video')
-      video.muted = false
-      video.playsInline = true
-      video.preload = 'auto'
-      video.src = URL.createObjectURL(fileCopy)
-      video.style.position = 'fixed'; video.style.left = '10px'; video.style.bottom = '10px'; video.style.width = '200px'; video.style.zIndex = '9999'; video.style.background = 'black'
-      document.body.appendChild(video)
-      await new Promise(r => { video.onloadedmetadata = r; setTimeout(r, 5000) })
-      video.currentTime = c.start
-      await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
-      try { await video.play() } catch { video.muted = true; try { await video.play() } catch {} }
-      const stream = video.captureStream()
-      const rec = new MediaRecorder(stream, { mimeType: 'video/webm', videoBitsPerSecond: 2500000 })
-      const chunks = []
-      rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data) }
-      const stopped = new Promise(r => rec.onstop = r)
-      rec.start(250)
-      await new Promise(r => {
-        const startedAt = Date.now()
-        const maxWait = (clipLen + 8) * 1000
-        const check = () => {
-          if (video.currentTime >= c.end || video.ended) r()
-          else if (Date.now() - startedAt > maxWait) r()
-          else setTimeout(check, 200)
-        }
-        check()
-      })
-      rec.stop()
-      await stopped
-      try { video.pause(); video.remove() } catch {}
-      allChunks.push(...chunks)
-      // Small gap between clips so timestamps reset cleanly
-      await new Promise(r => setTimeout(r, 300))
-    }
-    return new Blob(allChunks, { type: 'video/webm' })
-  }
-
   async function generateHighlight() {
     if (!file) return alert('Choose a video first')
     try {
@@ -255,54 +211,42 @@ export default function Home() {
       }
       setStatus(`AI picked ${clips.length} clips. Loading FFmpeg...`)
 
-      // --- Try FFmpeg CUT MODE with progress + timeout, fallback to isolated recorder ---
-      let highlightBlob = null
-      let usedFFmpeg = false
-      try {
-        const ffmpegJob = (async () => {
-          const { FFmpeg } = await import(/* webpackIgnore: true */ 'https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.15/+esm')
-          const { fetchFile } = await import(/* webpackIgnore: true */ 'https://cdn.jsdelivr.net/npm/@ffmpeg/util@0.12.2/+esm')
-          const base = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm'
-          setStatus('Downloading FFmpeg core (30MB, one-time)...')
-          const coreBytes = await fetchWithProgress(`${base}/ffmpeg-core.js`, 'FFmpeg core.js', s => setStatus(s))
-          const wasmBytes = await fetchWithProgress(`${base}/ffmpeg-core.wasm`, 'FFmpeg core.wasm', s => setStatus(s))
-          const coreJsBlob = URL.createObjectURL(new Blob([coreBytes], { type: 'text/javascript' }))
-          const wasmBlob = URL.createObjectURL(new Blob([wasmBytes], { type: 'application/wasm' }))
-          const ffmpeg = new FFmpeg()
-          ffmpeg.on('log', ({ message }) => console.log(message))
-          setStatus('Starting FFmpeg engine...')
-          await ffmpeg.load({ coreURL: coreJsBlob, wasmURL: wasmBlob, classWorkerURL: coreJsBlob })
-          setStatus(`FFmpeg ready. Cutting ${clips.length} clips with perfect sync...`)
-          await ffmpeg.writeFile('input.mp4', await fetchFile(fileCopy))
-          const clipFiles = []
-          for (let i = 0; i < clips.length; i++) {
-            const c = clips[i]
-            const dur = Math.max(1, c.end - c.start)
-            const outName = `clip${i}.mp4`
-            setStatus(`Cutting clip ${i+1}/${clips.length} (${Math.round(c.start)}s, ${Math.round(dur)}s)...`)
-            await ffmpeg.exec(['-ss', String(c.start), '-i', 'input.mp4', '-t', String(dur), '-c', 'copy', '-avoid_negative_ts', 'make_zero', outName])
-            clipFiles.push(outName)
-          }
-          const listContent = clipFiles.map(f => `file '${f}'`).join('\n')
-          await ffmpeg.writeFile('list.txt', new TextEncoder().encode(listContent))
-          setStatus('Joining clips into highlight.mp4...')
-          await ffmpeg.exec(['-f', 'concat', '-safe', '0', '-i', 'list.txt', '-c', 'copy', 'highlight.mp4'])
-          const data = await ffmpeg.readFile('highlight.mp4')
-          try { await ffmpeg.terminate() } catch {}
-          return new Blob([data.buffer], { type: 'video/mp4' })
-        })()
-        const timeout = new Promise((_, rej) => setTimeout(() => rej(new Error('FFmpeg timeout')), 90000))
-        highlightBlob = await Promise.race([ffmpegJob, timeout])
-        usedFFmpeg = true
-      } catch (ffErr) {
-        console.log('FFmpeg failed, using fallback recorder:', ffErr)
-        setStatus('FFmpeg took too long / failed. Using fallback recorder (isolated clips)...')
-        highlightBlob = await recordWithRecorder(fileCopy, clips, setStatus)
+      // --- FFmpeg CUT ONLY: no fallback, no gluing WebMs together ---
+      const { FFmpeg } = await import(/* webpackIgnore: true */ 'https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.15/+esm')
+      const { fetchFile } = await import(/* webpackIgnore: true */ 'https://cdn.jsdelivr.net/npm/@ffmpeg/util@0.12.2/+esm')
+      const base = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm'
+      setStatus('Downloading FFmpeg core (30MB, one-time)...')
+      const coreBytes = await fetchWithProgress(`${base}/ffmpeg-core.js`, 'FFmpeg core.js', s => setStatus(s))
+      const wasmBytes = await fetchWithProgress(`${base}/ffmpeg-core.wasm`, 'FFmpeg core.wasm', s => setStatus(s))
+      const coreJsBlob = URL.createObjectURL(new Blob([coreBytes], { type: 'text/javascript' }))
+      const wasmBlob = URL.createObjectURL(new Blob([wasmBytes], { type: 'application/wasm' }))
+      const ffmpeg = new FFmpeg()
+      ffmpeg.on('log', ({ message }) => console.log(message))
+      setStatus('Starting FFmpeg engine... (needs COOP/COEP headers from next.config.js)')
+      await ffmpeg.load({ coreURL: coreJsBlob, wasmURL: wasmBlob, classWorkerURL: coreJsBlob })
+      setStatus(`FFmpeg ready. Cutting ${clips.length} clips with perfect sync...`)
+      await ffmpeg.writeFile('input.mp4', await fetchFile(fileCopy))
+
+      const clipFiles = []
+      for (let i = 0; i < clips.length; i++) {
+        const c = clips[i]
+        const dur = Math.max(1, c.end - c.start)
+        const outName = `clip${i}.mp4`
+        setStatus(`Cutting clip ${i+1}/${clips.length} (${Math.round(c.start)}s, ${Math.round(dur)}s)...`)
+        await ffmpeg.exec(['-ss', String(c.start), '-i', 'input.mp4', '-t', String(dur), '-c', 'copy', '-avoid_negative_ts', 'make_zero', outName])
+        clipFiles.push(outName)
       }
 
-      const url = URL.createObjectURL(highlightBlob)
+      const listContent = clipFiles.map(f => `file '${f}'`).join('\n')
+      await ffmpeg.writeFile('list.txt', new TextEncoder().encode(listContent))
+      setStatus('Joining clips into highlight.mp4...')
+      await ffmpeg.exec(['-f', 'concat', '-safe', '0', '-i', 'list.txt', '-c', 'copy', 'highlight.mp4'])
+
+      const data = await ffmpeg.readFile('highlight.mp4')
+      const url = URL.createObjectURL(new Blob([data.buffer], { type: 'video/mp4' }))
       setHighlightUrl(url)
-      setStatus(`Done! Highlight ready - ${clips.length} clips ${usedFFmpeg ? '(FFmpeg cut, perfect sync, .mp4)' : '(fallback recorder)'}. Skipped ${skipped} bad chunks.`)
+      setStatus(`Done! Highlight ready - ${clips.length} clips (FFmpeg cut, perfect sync, .mp4). Skipped ${skipped} bad chunks.`)
+      try { await ffmpeg.terminate() } catch {}
     } catch (e) {
       setStatus('Highlight ERROR: ' + (e?.message || String(e)))
       console.error(e)
@@ -332,7 +276,7 @@ export default function Home() {
           <h3>Your Highlight:</h3>
           <video src={highlightUrl} controls style={{width:'100%', borderRadius:10}} />
           <br/>
-          <a href={highlightUrl} download={highlightUrl.endsWith('.mp4') ? 'highlight.mp4' : 'highlight.webm'} style={{display:'inline-block', marginTop:10, padding:'12px 20px', background:'black', color:'white', borderRadius:8, textDecoration:'none'}}>Download Highlight ⬇️</a>
+          <a href={highlightUrl} download="highlight.mp4" style={{display:'inline-block', marginTop:10, padding:'12px 20px', background:'black', color:'white', borderRadius:8, textDecoration:'none'}}>Download Highlight ⬇️</a>
         </div>
       )}
     </div>
