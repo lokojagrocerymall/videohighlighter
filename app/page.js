@@ -11,7 +11,6 @@ export default function Home() {
   const [highlightBlob, setHighlightBlob] = useState(null)
   const [highlightIsMp4, setHighlightIsMp4] = useState(false)
   const [converting, setConverting] = useState(false)
-  const [fixing, setFixing] = useState(false)
   const [transcriptPreview, setTranscriptPreview] = useState('')
   const [readyClips, setReadyClips] = useState(null)
   const [needLowMemoryTap, setNeedLowMemoryTap] = useState(false)
@@ -352,7 +351,6 @@ export default function Home() {
     const targetSeconds = targetHighlightSeconds(duration)
     const numClips = Math.max(3, Math.round(targetSeconds / 30))
     let pickData = null
-    let pickErr = null
     for (let attempt = 0; attempt < 2 && !pickData; attempt++) {
       try {
         setStatus(`Step 3/3: Picking best moments... try ${attempt+1}/2 (up to 90s) - target ${targetSeconds}s`)
@@ -369,13 +367,11 @@ export default function Home() {
         pickData = await pickRes.json()
         if (pickData.error) throw new Error(pickData.error)
       } catch (e) {
-        pickErr = e
         if (attempt === 0) await new Promise(r => setTimeout(r, 2000))
       }
     }
     if (!pickData) {
-      const fallback = localFallbackClips(duration)
-      return expandClipsToTarget(fallback, duration)
+      return expandClipsToTarget(localFallbackClips(duration), duration)
     }
     let pickText = pickData.response || pickData.result?.response || JSON.stringify(pickData)
     const match = pickText.match(/\{[\s\S]*\}/)
@@ -386,11 +382,8 @@ export default function Home() {
         clips = picked.clips || []
       }
     } catch {}
-    if (!clips.length) {
-      clips = localFallbackClips(duration)
-    }
-    clips = expandClipsToTarget(clips, duration)
-    return clips
+    if (!clips.length) clips = localFallbackClips(duration)
+    return expandClipsToTarget(clips, duration)
   }
 
   async function generateHighlight() {
@@ -485,64 +478,39 @@ export default function Home() {
     }
   }
 
-  // FIX TIMER: Remux MP4 with -c copy + faststart, rewrites correct duration. Fast, no re-encode.
-  async function fixMp4Duration() {
-    const srcBlob = highlightBlob
-    if (!srcBlob) return alert('Record a highlight first')
-    try {
-      setFixing(true)
-      setStatus('Fixing timer... Loading fixer (one time, ~30s). Do not leave this page.')
-      const loadFfmpeg = new Function('return import("https://unpkg.com/@ffmpeg/ffmpeg@0.12.15/dist/esm/index.js")')
-      const { createFFmpeg, fetchFile } = await loadFfmpeg()
-      const ffmpeg = createFFmpeg({ log: false })
-      await ffmpeg.load()
-      setStatus('Fixing timer... Rewriting header, ~10-20s for a 2-3 min file.')
-      const inputName = highlightIsMp4 ? 'input.mp4' : 'input.webm'
-      await ffmpeg.writeFile(inputName, await fetchFile(srcBlob))
-      // -c copy = no quality loss, just fixes header/duration + faststart for Gallery/WhatsApp
-      await ffmpeg.exec(['-i', inputName, '-c', 'copy', '-movflags', '+faststart', 'fixed.mp4'])
-      const data = await ffmpeg.readFile('fixed.mp4')
-      const fixedBlob = new Blob([data.buffer], { type: 'video/mp4' })
-      const url = URL.createObjectURL(fixedBlob)
-      setHighlightBlob(fixedBlob)
-      setHighlightUrl(url)
-      setHighlightIsMp4(true)
-      setFixing(false)
-      setStatus('Done! Timer fixed - Duration should now read 2:38 in Gallery. Tap Download Highlight MP4 below.')
-    } catch (e) {
-      setFixing(false)
-      setStatus('Fix timer failed: ' + e.message + ' - Original file still plays, just timer may show 00:03 in Gallery.')
-      console.error(e)
+  // AUTO-FIX: Join clips seamlessly + rebuild timestamps + correct duration. No tap needed, runs automatically after Record.
+  async function autoJoinSeamless(clipBlobs, inputExt) {
+    setConverting(true)
+    setStatus(`Joining ${clipBlobs.length} clips seamlessly + fixing timer automatically... Please wait 1-2 mins, do not leave.`)
+    const loadFfmpeg = new Function('return import("https://unpkg.com/@ffmpeg/ffmpeg@0.12.15/dist/esm/index.js")')
+    const { createFFmpeg, fetchFile } = await loadFfmpeg()
+    const ffmpeg = createFFmpeg({ log: false })
+    await ffmpeg.load()
+    const n = clipBlobs.length
+    const inputs = []
+    const filterParts = []
+    const mapParts = []
+    for (let i = 0; i < n; i++) {
+      const name = `clip${i}.${inputExt}`
+      await ffmpeg.writeFile(name, await fetchFile(clipBlobs[i]))
+      inputs.push('-i', name)
+      // Reset timestamps per clip so join is seamless, no gaps
+      filterParts.push(`[${i}:v]setpts=N/30/TB[v${i}]`)
+      filterParts.push(`[${i}:a]asetpts=N/48000/TB[a${i}]`)
+      mapParts.push(`[v${i}][a${i}]`)
     }
-  }
-
-  async function convertToMp4() {
-    const srcBlob = highlightBlob
-    if (!srcBlob) return alert('Record a highlight first')
-    if (highlightIsMp4) return
-    try {
-      setConverting(true)
-      setStatus('Converting to MP4... Loading converter (one time, ~30s). Do not leave this page.')
-      const loadFfmpeg = new Function('return import("https://unpkg.com/@ffmpeg/ffmpeg@0.12.15/dist/esm/index.js")')
-      const { createFFmpeg, fetchFile } = await loadFfmpeg()
-      const ffmpeg = createFFmpeg({ log: false })
-      await ffmpeg.load()
-      setStatus('Converting to MP4... Encoding, please wait 1-2 mins for a 2-3 min highlight.')
-      await ffmpeg.writeFile('input.webm', await fetchFile(srcBlob))
-      await ffmpeg.exec(['-i', 'input.webm', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', 'highlight.mp4'])
-      const data = await ffmpeg.readFile('highlight.mp4')
-      const mp4Blob = new Blob([data.buffer], { type: 'video/mp4' })
-      const url = URL.createObjectURL(mp4Blob)
-      setHighlightBlob(mp4Blob)
-      setHighlightUrl(url)
-      setHighlightIsMp4(true)
-      setConverting(false)
-      setStatus('Done! MP4 ready - tap Download Highlight MP4 below.')
-    } catch (e) {
-      setConverting(false)
-      setStatus('MP4 convert failed: ' + e.message + ' - Your WebM file still works, you can download it as WebM.')
-      console.error(e)
-    }
+    const filter = filterParts.join(';') + ';' + mapParts.join('') + `concat=n=${n}:v=1:a=1[v][a]`
+    // Re-encode to H264 + AAC with fresh timestamps + faststart = correct Gallery duration + no gap
+    await ffmpeg.exec([...inputs, '-filter_complex', filter, '-map', '[v]', '-map', '[a]', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-r', '30', '-c:a', 'aac', '-b:a', '128k', '-ar', '48000', '-movflags', '+faststart', 'highlight.mp4'])
+    const data = await ffmpeg.readFile('highlight.mp4')
+    const finalBlob = new Blob([data.buffer], { type: 'video/mp4' })
+    const url = URL.createObjectURL(finalBlob)
+    setHighlightBlob(finalBlob)
+    setHighlightUrl(url)
+    setHighlightIsMp4(true)
+    setConverting(false)
+    setStatus(`Done! ONE seamless highlight - ${n} clips joined, no gaps, timer fixed. Tap Download Highlight MP4 below.`)
+    return finalBlob
   }
 
   async function recordHighlightNow() {
@@ -555,8 +523,9 @@ export default function Home() {
       setHighlightBlob(null)
       setHighlightIsMp4(false)
       const mime = getRecorderMime()
-      const isMp4 = mime.includes('mp4')
-      setStatus(`Recording ONE file in ${isMp4 ? 'MP4' : 'WebM'}... Watch the small video at bottom-left - it should be MOVING now.`)
+      const isMp4Input = mime.includes('mp4')
+      const inputExt = isMp4Input ? 'mp4' : 'webm'
+      setStatus(`Recording ${clips.length} clips separately for seamless join... Watch small video at bottom-left.`)
       const video = document.createElement('video')
       video.muted = false
       video.playsInline = true
@@ -567,14 +536,10 @@ export default function Home() {
       document.body.appendChild(video)
       await new Promise((res) => { video.onloadedmetadata = res; setTimeout(res, 5000) })
       const stream = video.captureStream()
-      const recOptions = mime ? { mimeType: mime, videoBitsPerSecond: 2500000 } : { videoBitsPerSecond: 2500000 }
-      const rec = new MediaRecorder(stream, recOptions)
-      const outChunks = []
-      rec.ondataavailable = e => { if (e.data.size) outChunks.push(e.data) }
-      const stopped = new Promise(r => rec.onstop = r)
+
+      // First tap check: can video play?
       video.currentTime = clips[0].start
       await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
-      video.playbackRate = 1
       try { await video.play() } catch { video.muted = true; await video.play(); setTimeout(() => { video.muted = false }, 500) }
       const t0 = video.currentTime
       await new Promise(r => setTimeout(r, 1000))
@@ -583,41 +548,24 @@ export default function Home() {
         setStatus('Video is still blocked by Chrome. Tap the small video at bottom-left to PLAY it, then tap Record again.')
         return
       }
-      await new Promise(r => setTimeout(r, 300))
-      rec.start(250)
+      try { video.pause() } catch {}
+
+      const clipBlobs = []
       for (let i = 0; i < clips.length; i++) {
         const c = clips[i]
         const clipLen = c.end - c.start
-        if (i > 0) {
-          const gapSec = c.start - clips[i-1].end
-          setStatus(`Fast-forwarding ${Math.round(gapSec)}s to clip ${i+1}/${clips.length} at 8x (not recording gap)...`)
-          try { if (rec.state === 'recording') rec.pause() } catch {}
-          video.playbackRate = 8
-          if (video.paused) { try { await video.play() } catch {} }
-          await new Promise(r => {
-            const check = () => {
-              if (video.currentTime >= c.start - 0.2 || video.ended) { r() }
-              else setTimeout(check, 100)
-            }
-            check()
-          })
-          video.playbackRate = 1
-          await new Promise(r => setTimeout(r, 300))
-          if (video.currentTime < c.start) {
-            await new Promise(r => {
-              const check = () => {
-                if (video.currentTime >= c.start) { r() }
-                else setTimeout(check, 100)
-              }
-              check()
-            })
-          }
-          try { if (rec.state === 'paused') rec.resume() } catch {}
-          await new Promise(r => setTimeout(r, 200))
-          setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)...`)
-        } else {
-          setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)...`)
-        }
+        setStatus(`Recording clip ${i+1}/${clips.length} (${Math.round(c.start)}s - ${Math.round(c.end)}s) - statement ${i+1}...`)
+        video.currentTime = c.start
+        await new Promise(r => { video.onseeked = r; setTimeout(r, 600) })
+        video.playbackRate = 1
+        try { await video.play() } catch {}
+        await new Promise(r => setTimeout(r, 250))
+        const recOptions = mime ? { mimeType: mime, videoBitsPerSecond: 2500000 } : { videoBitsPerSecond: 2500000 }
+        const rec = new MediaRecorder(stream, recOptions)
+        const outChunks = []
+        rec.ondataavailable = e => { if (e.data.size) outChunks.push(e.data) }
+        const stopped = new Promise(r => rec.onstop = r)
+        rec.start(250)
         await new Promise(r => {
           const startedAt = Date.now()
           const maxWait = (clipLen + 10) * 1000
@@ -628,22 +576,24 @@ export default function Home() {
           }
           check()
         })
+        try { if (rec.state !== 'inactive') rec.stop() } catch {}
+        await stopped
+        try { video.pause() } catch {}
+        const blob = new Blob(outChunks, { type: mime || 'video/mp4' })
+        if (blob.size > 1000) clipBlobs.push(blob)
+        // Fast-forward to next clip (not recorded) - just seek, no recording
+        if (i < clips.length - 1) {
+          setStatus(`Moving to next statement ${i+2}/${clips.length}...`)
+          await new Promise(r => setTimeout(r, 300))
+        }
       }
-      try { if (rec.state !== 'inactive') rec.stop() } catch {}
-      await stopped
       try { video.pause(); video.remove() } catch {}
-      const blobType = isMp4 ? 'video/mp4' : 'video/webm'
-      const blob = new Blob(outChunks, { type: blobType })
-      const url = URL.createObjectURL(blob)
-      setHighlightBlob(blob)
-      setHighlightUrl(url)
-      setHighlightIsMp4(isMp4)
-      if (isMp4) {
-        setStatus(`Done! ONE highlight file - ${clips.length} clips, MP4 ready. Tap "Fix Timer" below to fix Gallery duration, then Download. Skipped ${ref.current.skipped || 0} bad chunks.`)
-      } else {
-        setStatus(`Done! ONE highlight file - ${clips.length} clips, in WebM. Tap "Convert to MP4" below for MP4. Skipped ${ref.current.skipped || 0} bad chunks.`)
-      }
+      if (!clipBlobs.length) throw new Error('No clips recorded')
+
+      // If only 1 clip, still auto-fix timer via same seamless path
+      await autoJoinSeamless(clipBlobs, inputExt)
     } catch (e) {
+      setConverting(false)
       setStatus('Highlight ERROR: ' + (e?.message || String(e)))
       console.error(e)
     }
@@ -653,7 +603,7 @@ export default function Home() {
     <div style={{ maxWidth:500, margin:'40px auto', padding:20, fontFamily:'sans-serif' }}>
       <h1>VideoHighlighter 🎬</h1>
       <p>Upload a 2hr video. Get a highlight - 2 mins for every 20 mins of video.</p>
-      <p style={{ fontSize:13, color:'#555' }}>Rule: 2 mins highlight per 20 mins video. Big files need 3 taps: 1) Generate, 2) Start Low-Memory, 3) Record.</p>
+      <p style={{ fontSize:13, color:'#555' }}>Rule: 2 mins highlight per 20 mins video. Big files need 3 taps: 1) Generate, 2) Start Low-Memory, 3) Record. Join + timer fix is now automatic.</p>
       <input type="file" accept="video/*" onChange={handleFileSelect} />
       {file && <p style={{fontSize:14}}>Selected: {file.name} - {formatSize(file.size)}</p>}
       <br/>
@@ -675,20 +625,14 @@ export default function Home() {
       {highlight && <p style={{fontSize:13, color:'green'}}>Saved in R2 as: {highlight}</p>}
       {highlightUrl && (
         <div style={{marginTop:20}}>
-          <h3>Your Highlight - ONE file {highlightIsMp4 ? '(MP4)' : '(WebM)'}:</h3>
+          <h3>Your Highlight - ONE seamless file (MP4):</h3>
           <video src={highlightUrl} controls style={{width:'100%', borderRadius:10}} />
           <br/>
-          {highlightIsMp4 && (
-            <button onClick={fixMp4Duration} disabled={fixing} style={{display:'inline-block', marginTop:10, marginRight:8, padding:'12px 20px', background:'#0a7', color:'white', borderRadius:8, border:'none', fontWeight:'bold'}}>{fixing ? 'Fixing timer... Please wait' : 'Fix Timer (MP4) 🕒'}</button>
-          )}
-          {!highlightIsMp4 && (
-            <button onClick={convertToMp4} disabled={converting} style={{display:'inline-block', marginTop:10, marginRight:8, padding:'12px 20px', background:'#e67e00', color:'white', borderRadius:8, border:'none', fontWeight:'bold'}}>{converting ? 'Converting to MP4... Please wait' : 'Convert to MP4 🔄'}</button>
-          )}
-          <a href={highlightUrl} download={highlightIsMp4 ? 'highlight.mp4' : 'highlight.webm'} style={{display:'inline-block', marginTop:10, padding:'12px 20px', background:'black', color:'white', borderRadius:8, textDecoration:'none'}}>{highlightIsMp4 ? 'Download Highlight MP4 ⬇️' : 'Download Highlight WebM ⬇️'}</a>
-          {highlightIsMp4 && <p style={{fontSize:12, color:'#555'}}>If Gallery shows Duration 00:03, tap Fix Timer first, then Download. Fix is fast, no quality loss.</p>}
-          {!highlightIsMp4 && <p style={{fontSize:12, color:'#555'}}>MP4 works in Gallery, WhatsApp, TikTok. WebM also works in Chrome. Convert takes 1-2 mins, do it on WiFi.</p>}
+          <a href={highlightUrl} download="highlight.mp4" style={{display:'inline-block', marginTop:10, padding:'12px 20px', background:'black', color:'white', borderRadius:8, textDecoration:'none'}}>Download Highlight MP4 ⬇️</a>
+          <p style={{fontSize:12, color:'#555'}}>Seamless join + timer fixed automatically. No gaps between statements.</p>
         </div>
       )}
+      {converting && <p style={{fontSize:13, color:'#0a7'}}>Joining clips seamlessly + fixing timer... please wait, do not leave this page.</p>}
     </div>
   )
 }
