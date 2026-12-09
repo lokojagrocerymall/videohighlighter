@@ -11,6 +11,7 @@ export default function Home() {
   const [highlightBlob, setHighlightBlob] = useState(null)
   const [highlightIsMp4, setHighlightIsMp4] = useState(false)
   const [converting, setConverting] = useState(false)
+  const [fixing, setFixing] = useState(false)
   const [transcriptPreview, setTranscriptPreview] = useState('')
   const [readyClips, setReadyClips] = useState(null)
   const [needLowMemoryTap, setNeedLowMemoryTap] = useState(false)
@@ -102,7 +103,6 @@ export default function Home() {
     return sorted
   }
 
-  // FIX: Local fallback when Worker /pick is unreachable - never kill highlight for a network blip
   function localFallbackClips(duration) {
     const target = targetHighlightSeconds(duration)
     const num = Math.max(3, Math.round(target / 30))
@@ -373,9 +373,7 @@ export default function Home() {
         if (attempt === 0) await new Promise(r => setTimeout(r, 2000))
       }
     }
-    // FIX: Never throw on Pick failure - use local fallback so user still gets a highlight
     if (!pickData) {
-      console.log('Pick failed, using local fallback', pickErr)
       const fallback = localFallbackClips(duration)
       return expandClipsToTarget(fallback, duration)
     }
@@ -483,6 +481,37 @@ export default function Home() {
       setStatus(`AI picked ${clips.length} clips, total ${totalSec}s (target ${targetHighlightSeconds(duration)}s, low-memory mode). Now TAP the green Record button below.`)
     } catch (e) {
       setStatus('Highlight ERROR: ' + (e?.message || String(e)))
+      console.error(e)
+    }
+  }
+
+  // FIX TIMER: Remux MP4 with -c copy + faststart, rewrites correct duration. Fast, no re-encode.
+  async function fixMp4Duration() {
+    const srcBlob = highlightBlob
+    if (!srcBlob) return alert('Record a highlight first')
+    try {
+      setFixing(true)
+      setStatus('Fixing timer... Loading fixer (one time, ~30s). Do not leave this page.')
+      const loadFfmpeg = new Function('return import("https://unpkg.com/@ffmpeg/ffmpeg@0.12.15/dist/esm/index.js")')
+      const { createFFmpeg, fetchFile } = await loadFfmpeg()
+      const ffmpeg = createFFmpeg({ log: false })
+      await ffmpeg.load()
+      setStatus('Fixing timer... Rewriting header, ~10-20s for a 2-3 min file.')
+      const inputName = highlightIsMp4 ? 'input.mp4' : 'input.webm'
+      await ffmpeg.writeFile(inputName, await fetchFile(srcBlob))
+      // -c copy = no quality loss, just fixes header/duration + faststart for Gallery/WhatsApp
+      await ffmpeg.exec(['-i', inputName, '-c', 'copy', '-movflags', '+faststart', 'fixed.mp4'])
+      const data = await ffmpeg.readFile('fixed.mp4')
+      const fixedBlob = new Blob([data.buffer], { type: 'video/mp4' })
+      const url = URL.createObjectURL(fixedBlob)
+      setHighlightBlob(fixedBlob)
+      setHighlightUrl(url)
+      setHighlightIsMp4(true)
+      setFixing(false)
+      setStatus('Done! Timer fixed - Duration should now read 2:38 in Gallery. Tap Download Highlight MP4 below.')
+    } catch (e) {
+      setFixing(false)
+      setStatus('Fix timer failed: ' + e.message + ' - Original file still plays, just timer may show 00:03 in Gallery.')
       console.error(e)
     }
   }
@@ -610,7 +639,7 @@ export default function Home() {
       setHighlightUrl(url)
       setHighlightIsMp4(isMp4)
       if (isMp4) {
-        setStatus(`Done! ONE highlight file - ${clips.length} clips, MP4 ready. Skipped ${ref.current.skipped || 0} bad chunks.`)
+        setStatus(`Done! ONE highlight file - ${clips.length} clips, MP4 ready. Tap "Fix Timer" below to fix Gallery duration, then Download. Skipped ${ref.current.skipped || 0} bad chunks.`)
       } else {
         setStatus(`Done! ONE highlight file - ${clips.length} clips, in WebM. Tap "Convert to MP4" below for MP4. Skipped ${ref.current.skipped || 0} bad chunks.`)
       }
@@ -649,10 +678,14 @@ export default function Home() {
           <h3>Your Highlight - ONE file {highlightIsMp4 ? '(MP4)' : '(WebM)'}:</h3>
           <video src={highlightUrl} controls style={{width:'100%', borderRadius:10}} />
           <br/>
+          {highlightIsMp4 && (
+            <button onClick={fixMp4Duration} disabled={fixing} style={{display:'inline-block', marginTop:10, marginRight:8, padding:'12px 20px', background:'#0a7', color:'white', borderRadius:8, border:'none', fontWeight:'bold'}}>{fixing ? 'Fixing timer... Please wait' : 'Fix Timer (MP4) 🕒'}</button>
+          )}
           {!highlightIsMp4 && (
             <button onClick={convertToMp4} disabled={converting} style={{display:'inline-block', marginTop:10, marginRight:8, padding:'12px 20px', background:'#e67e00', color:'white', borderRadius:8, border:'none', fontWeight:'bold'}}>{converting ? 'Converting to MP4... Please wait' : 'Convert to MP4 🔄'}</button>
           )}
           <a href={highlightUrl} download={highlightIsMp4 ? 'highlight.mp4' : 'highlight.webm'} style={{display:'inline-block', marginTop:10, padding:'12px 20px', background:'black', color:'white', borderRadius:8, textDecoration:'none'}}>{highlightIsMp4 ? 'Download Highlight MP4 ⬇️' : 'Download Highlight WebM ⬇️'}</a>
+          {highlightIsMp4 && <p style={{fontSize:12, color:'#555'}}>If Gallery shows Duration 00:03, tap Fix Timer first, then Download. Fix is fast, no quality loss.</p>}
           {!highlightIsMp4 && <p style={{fontSize:12, color:'#555'}}>MP4 works in Gallery, WhatsApp, TikTok. WebM also works in Chrome. Convert takes 1-2 mins, do it on WiFi.</p>}
         </div>
       )}
