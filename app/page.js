@@ -18,6 +18,76 @@ export default function Home() {
     return (b/1024/1024).toFixed(1)+' MB'
   }
 
+  // FIX 1: Remove Whisper hallucinations - repeated same word = music/singing, not speech
+  function cleanTranscriptText(text) {
+    if (!text) return ''
+    const words = text.trim().split(/\s+/).filter(Boolean)
+    if (words.length < 5) return text
+    const counts = {}
+    for (const w of words) { const k = w.toLowerCase().replace(/[^a-z0-9\u0900-\u097F]/g,''); counts[k] = (counts[k] || 0) + 1 }
+    const maxCount = Math.max(...Object.values(counts))
+    const uniqueRatio = Object.keys(counts).length / words.length
+    // Same word >40% of chunk, or <20% unique words = hallucination
+    if (maxCount / words.length > 0.4 || uniqueRatio < 0.2) {
+      return '[singing / music / shouting - no clear words, high energy]'
+    }
+    return text
+  }
+
+  // FIX 2: Measure loudness / energy per chunk - loud = likely highlight for church videos
+  function energyLabel(audioBuffer, startSec, endSec) {
+    try {
+      const sr = audioBuffer.sampleRate
+      const ch = audioBuffer.getChannelData(0)
+      const s0 = Math.floor(startSec * sr)
+      const s1 = Math.min(Math.floor(endSec * sr), ch.length)
+      let sum = 0, n = 0
+      const step = Math.max(1, Math.floor((s1 - s0) / 2000))
+      for (let i = s0; i < s1; i += step) { sum += ch[i] * ch[i]; n++ }
+      const rms = Math.sqrt(sum / Math.max(1, n))
+      if (rms > 0.12) return 'HIGH'
+      if (rms > 0.05) return 'MED'
+      return 'LOW'
+    } catch { return 'MED' }
+  }
+
+  // FIX 3: Expand clips if AI gave too short a highlight
+  function expandClipsToTarget(clips, duration) {
+    if (!clips.length) return clips
+    // Target: 15% of video, min 90s, max 180s
+    const target = Math.min(180, Math.max(90, Math.round(duration * 0.15)))
+    let sorted = [...clips].sort((a, b) => a.start - b.start)
+    // First, expand each clip to at least 35s, max 60s, without overlapping
+    sorted = sorted.map((c, idx) => {
+      let start = c.start
+      let end = c.end
+      const want = 40
+      if (end - start < want) {
+        const extra = want - (end - start)
+        start = Math.max(0, start - Math.floor(extra / 2))
+        end = Math.min(duration, end + Math.ceil(extra / 2))
+        // Avoid overlap with previous
+        if (idx > 0 && start < sorted[idx-1].end + 2) start = sorted[idx-1].end + 2
+        if (idx > 0 && start >= end) { start = sorted[idx-1].end + 2; end = start + 20 }
+      }
+      return { start: Math.floor(start), end: Math.floor(end) }
+    })
+    let total = sorted.reduce((s, c) => s + (c.end - c.start), 0)
+    // If still short, add extra clips in gaps (every ~1/5 of video) until target reached
+    if (total < target) {
+      const needed = target - total
+      const addCount = Math.ceil(needed / 40)
+      for (let k = 0; k < addCount; k++) {
+        const pos = Math.floor(duration * (k + 1) / (addCount + 1))
+        const nc = { start: pos, end: Math.min(duration, pos + 40) }
+        const overlaps = sorted.some(c => !(nc.end < c.start - 5 || nc.start > c.end + 5))
+        if (!overlaps) sorted.push(nc)
+      }
+      sorted.sort((a, b) => a.start - b.start)
+    }
+    return sorted
+  }
+
   async function handleFileSelect(e) {
     const picked = e.target.files[0]
     if (!picked) return
@@ -178,7 +248,7 @@ export default function Home() {
     const tData = await res.json()
     if (tData.error) throw new Error('Whisper: ' + tData.error)
     let text = tData.text || tData.result?.text || ''
-    if (text.length > 50 && new Set(text.split(' ')).size < 3) text = '[unclear audio]'
+    text = cleanTranscriptText(text)
     return text
   }
 
@@ -233,10 +303,11 @@ export default function Home() {
           const tData = await res.json()
           if (tData.error) throw new Error('Whisper: ' + tData.error)
           text = tData.text || tData.result?.text || ''
+          text = cleanTranscriptText(text)
           if (!text.trim()) throw new Error('Whisper returned empty text for this segment')
           ok = true
         } catch (e) {
-          if (attempt === 1) { skipped++; text = `[unclear / no speech in this segment]` }
+          if (attempt === 1) { skipped++; text = `[singing / music / shouting - no clear words]` }
           else await new Promise(r => setTimeout(r, 1000))
         }
       }
@@ -249,15 +320,22 @@ export default function Home() {
 
   async function pickClips(transcript, duration) {
     setStatus('Step 3/3: Picking best moments... (up to 90s, please wait)')
-    const shortTranscript = transcript.slice(0, 8000)
+    const shortTranscript = transcript.slice(0, 10000)
+    const targetSeconds = Math.min(180, Math.max(90, Math.round(duration * 0.15)))
     let pickData = null
     let pickErr = null
     for (let attempt = 0; attempt < 2 && !pickData; attempt++) {
       try {
-        setStatus(`Step 3/3: Picking best moments... try ${attempt+1}/2 (up to 90s)`)
+        setStatus(`Step 3/3: Picking best moments... try ${attempt+1}/2 (up to 90s) - target ${targetSeconds}s`)
         const pickRes = await fetchWithTimeout(`${WORKER}/pick`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ transcript: shortTranscript })
+          body: JSON.stringify({
+            transcript: shortTranscript,
+            targetSeconds,
+            numClips: 5,
+            clipSeconds: 35,
+            instruction: `Pick 5 clips, each 30-40 seconds, total about ${targetSeconds} seconds. Prefer HIGH energy, clear speech, shouting, singing peaks, laughter, applause. Avoid LOW energy / silent / music-only parts if possible.`
+          })
         }, 90000)
         pickData = await pickRes.json()
         if (pickData.error) throw new Error(pickData.error)
@@ -279,12 +357,14 @@ export default function Home() {
     if (!clips.length) {
       const third = Math.floor(duration / 3)
       clips = [
-        { start: 10, end: 30 },
-        { start: third, end: third + 20 },
-        { start: third * 2, end: third * 2 + 20 },
+        { start: 10, end: 50 },
+        { start: third, end: third + 40 },
+        { start: third * 2, end: third * 2 + 40 },
       ].filter(c => c.end <= duration)
-      if (!clips.length) clips = [{ start: 0, end: Math.min(20, duration) }]
+      if (!clips.length) clips = [{ start: 0, end: Math.min(40, duration) }]
     }
+    // FIX: Expand to target even if Worker returns only 3 short clips
+    clips = expandClipsToTarget(clips, duration)
     return clips
   }
 
@@ -335,7 +415,8 @@ export default function Home() {
               try { text = await transcribeOneChunk(audioBuffer, start, dur); ok = true }
               catch (e) { if (attempt === 1) { skipped++ } else { await new Promise(r => setTimeout(r, 800)) } }
             }
-            results[idx] = ok ? `\n[${start}s-${start+30}s] ${text}` : ''
+            const energy = energyLabel(audioBuffer, start, Math.min(start + 30, dur))
+            results[idx] = ok ? `\n[${start}s-${start+30}s] ENERGY:${energy} ${text}` : ''
             done++
             setStatus(`Transcribing ${done}/${totalChunks} (${Math.round((done/totalChunks)*100)}% - 3 at a time)...`)
             setTranscriptPreview(results.slice(0, idx + 1).join('').slice(-400))
@@ -349,7 +430,8 @@ export default function Home() {
       const clips = await pickClips(transcript, duration)
       ref.current.skipped = skipped
       setReadyClips(clips)
-      setStatus(`AI picked ${clips.length} clips. Now TAP the green Record button below.`)
+      const totalSec = clips.reduce((s, c) => s + (c.end - c.start), 0)
+      setStatus(`AI picked ${clips.length} clips, total ${totalSec}s. Now TAP the green Record button below.`)
     } catch (e) {
       setStatus('Highlight ERROR: ' + (e?.message || String(e)))
       console.error(e)
@@ -368,20 +450,19 @@ export default function Home() {
       const clips = await pickClips(fb.transcript, duration)
       ref.current.skipped = fb.skipped
       setReadyClips(clips)
-      setStatus(`AI picked ${clips.length} clips (low-memory mode). Now TAP the green Record button below.`)
+      const totalSec = clips.reduce((s, c) => s + (c.end - c.start), 0)
+      setStatus(`AI picked ${clips.length} clips, total ${totalSec}s (low-memory mode). Now TAP the green Record button below.`)
     } catch (e) {
       setStatus('Highlight ERROR: ' + (e?.message || String(e)))
       console.error(e)
     }
   }
 
-  // FIX: No more seeks after Clip 1. Fast-forward at 8x between clips, pause recorder in gaps.
   async function recordHighlightNow() {
     const clipsRaw = readyClips
     const fileCopy = getWorkingFile()
     if (!clipsRaw || !fileCopy) return alert('Tap Generate Highlight first')
     try {
-      // Sort clips by start, so fast-forward only goes forward
       const clips = [...clipsRaw].sort((a, b) => a.start - b.start)
       setHighlightUrl(null)
       setStatus('Recording ONE file... Watch the small video at bottom-left - it should be MOVING now.')
@@ -399,8 +480,6 @@ export default function Home() {
       const outChunks = []
       rec.ondataavailable = e => { if (e.data.size) outChunks.push(e.data) }
       const stopped = new Promise(r => rec.onstop = r)
-
-      // ONLY ONE SEEK in the whole recording - to Clip 1. This is the one that was perfect.
       video.currentTime = clips[0].start
       await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
       video.playbackRate = 1
@@ -414,18 +493,15 @@ export default function Home() {
       }
       await new Promise(r => setTimeout(r, 300))
       rec.start(250)
-
       for (let i = 0; i < clips.length; i++) {
         const c = clips[i]
         const clipLen = c.end - c.start
         if (i > 0) {
-          // GAP: pause recorder, fast-forward at 8x to next clip - NO SEEK, NO LAG
           const gapSec = c.start - clips[i-1].end
           setStatus(`Fast-forwarding ${Math.round(gapSec)}s to clip ${i+1}/${clips.length} at 8x (not recording gap)...`)
           try { if (rec.state === 'recording') rec.pause() } catch {}
           video.playbackRate = 8
           if (video.paused) { try { await video.play() } catch {} }
-          // Wait until we are just before next clip start
           await new Promise(r => {
             const check = () => {
               if (video.currentTime >= c.start - 0.2 || video.ended) { r() }
@@ -433,10 +509,8 @@ export default function Home() {
             }
             check()
           })
-          // Back to normal speed, let video settle, then resume recording
           video.playbackRate = 1
           await new Promise(r => setTimeout(r, 300))
-          // Small nudge: ensure we are at/after start, not before
           if (video.currentTime < c.start) {
             await new Promise(r => {
               const check = () => {
@@ -452,7 +526,6 @@ export default function Home() {
         } else {
           setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)...`)
         }
-        // Record this clip at 1x until its end
         await new Promise(r => {
           const startedAt = Date.now()
           const maxWait = (clipLen + 10) * 1000
