@@ -16,7 +16,6 @@ export default function Home() {
     return (b/1024/1024).toFixed(1)+' MB'
   }
 
-  // FIX: Copy file IMMEDIATELY on pick, while permission is still fresh
   async function handleFileSelect(e) {
     const picked = e.target.files[0]
     if (!picked) return
@@ -38,7 +37,6 @@ export default function Home() {
   }
 
   function getWorkingFile() {
-    // Use the locked-in copy if we have it, else the original
     return ref.current.fileCopy || file
   }
 
@@ -155,7 +153,6 @@ export default function Home() {
     if (!workingFile) return alert('Choose a video first')
     try {
       setHighlightUrl(null)
-      // No more re-reading the original file - use the locked-in copy
       const fileCopy = workingFile
       setStatus('Step 1/3: Decoding audio FAST...')
       const arrayBuf = await fileCopy.arrayBuffer()
@@ -240,6 +237,19 @@ export default function Home() {
       rec.ondataavailable = e => { if (e.data.size) outChunks.push(e.data) }
       const stopped = new Promise(r => rec.onstop = r)
 
+      // FIX SYNC: Start recorder ONLY after video is really playing with a picture.
+      // And PAUSE recorder during every seek, RESUME only after picture is back.
+      // This stops audio running ahead while video is still finding the frame.
+      const waitForPlayingPicture = async () => {
+        // Wait until video has a frame and is playing
+        for (let k = 0; k < 20; k++) {
+          if (!video.paused && video.readyState >= 3 && video.currentTime > 0) break
+          await new Promise(r => setTimeout(r, 100))
+        }
+        // Extra settle time so first frame is in the recorder
+        await new Promise(r => setTimeout(r, 400))
+      }
+
       video.muted = false
       video.currentTime = clips[0].start
       await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
@@ -248,17 +258,22 @@ export default function Home() {
         try { await video.play() } catch {}
         setTimeout(() => { video.muted = false }, 500)
       }
-      await new Promise(r => setTimeout(r, 300))
+      await waitForPlayingPicture()
       rec.start(250)
 
       for (let i = 0; i < clips.length; i++) {
         const c = clips[i]
         const clipLen = c.end - c.start
         if (i > 0) {
-          setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)...`)
+          setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)... Jumping, recorder paused during jump.`)
+          // Pause recorder FIRST - no audio recorded during seek
+          try { if (rec.state === 'recording') rec.pause() } catch {}
           video.currentTime = c.start
           await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
           if (video.paused) { try { await video.play() } catch {} }
+          await waitForPlayingPicture()
+          // Resume only now that video + audio are together again
+          try { if (rec.state === 'paused') rec.resume() } catch {}
         } else {
           setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)...`)
         }
