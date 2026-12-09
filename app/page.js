@@ -8,6 +8,9 @@ export default function Home() {
   const [progress, setProgress] = useState(0)
   const [highlight, setHighlight] = useState(null)
   const [highlightUrl, setHighlightUrl] = useState(null)
+  const [highlightBlob, setHighlightBlob] = useState(null)
+  const [highlightIsMp4, setHighlightIsMp4] = useState(false)
+  const [converting, setConverting] = useState(false)
   const [transcriptPreview, setTranscriptPreview] = useState('')
   const [readyClips, setReadyClips] = useState(null)
   const [needLowMemoryTap, setNeedLowMemoryTap] = useState(false)
@@ -18,7 +21,22 @@ export default function Home() {
     return (b/1024/1024).toFixed(1)+' MB'
   }
 
-  // RULE: 2 mins highlight for every 20 mins video = 10% of duration, min 60s, max 300s
+  // MP4: try native MP4 recording first, fallback to WebM
+  function getRecorderMime() {
+    const candidates = [
+      'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+      'video/mp4;codecs=avc1,mp4a',
+      'video/mp4',
+      'video/webm;codecs=vp9,opus',
+      'video/webm;codecs=vp8,opus',
+      'video/webm'
+    ]
+    for (const m of candidates) {
+      try { if (window.MediaRecorder && MediaRecorder.isTypeSupported(m)) return m } catch {}
+    }
+    return ''
+  }
+
   function targetHighlightSeconds(duration) {
     return Math.min(300, Math.max(60, Math.round(duration * 0.10)))
   }
@@ -92,6 +110,8 @@ export default function Home() {
     setProgress(0)
     setStatus('')
     setHighlightUrl(null)
+    setHighlightBlob(null)
+    setHighlightIsMp4(false)
     setReadyClips(null)
     setNeedLowMemoryTap(false)
     setStatus('Locking file in... do not leave this page.')
@@ -370,6 +390,8 @@ export default function Home() {
     if (!workingFile) return alert('Choose a video first')
     try {
       setHighlightUrl(null)
+      setHighlightBlob(null)
+      setHighlightIsMp4(false)
       setReadyClips(null)
       setNeedLowMemoryTap(false)
       const fileCopy = workingFile
@@ -455,6 +477,37 @@ export default function Home() {
     }
   }
 
+  // MP4 CONVERSION: WebM -> MP4 in browser, only if native MP4 recording was not available
+  async function convertToMp4() {
+    const srcBlob = highlightBlob
+    if (!srcBlob) return alert('Record a highlight first')
+    if (highlightIsMp4) return
+    try {
+      setConverting(true)
+      setStatus('Converting to MP4... Loading converter (one time, ~30s). Do not leave this page.')
+      // Load ffmpeg.wasm from CDN dynamically
+      const { createFFmpeg, fetchFile } = await import('https://unpkg.com/@ffmpeg/ffmpeg@0.12.15/dist/esm/index.js')
+      const ffmpeg = createFFmpeg({ log: false })
+      await ffmpeg.load()
+      setStatus('Converting to MP4... Encoding, please wait 1-2 mins for a 2-3 min highlight.')
+      await ffmpeg.writeFile('input.webm', await fetchFile(srcBlob))
+      // Re-encode to H.264 + AAC for maximum compatibility (WhatsApp / Gallery / TikTok)
+      await ffmpeg.exec(['-i', 'input.webm', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', 'highlight.mp4'])
+      const data = await ffmpeg.readFile('highlight.mp4')
+      const mp4Blob = new Blob([data.buffer], { type: 'video/mp4' })
+      const url = URL.createObjectURL(mp4Blob)
+      setHighlightBlob(mp4Blob)
+      setHighlightUrl(url)
+      setHighlightIsMp4(true)
+      setConverting(false)
+      setStatus('Done! MP4 ready - tap Download Highlight MP4 below.')
+    } catch (e) {
+      setConverting(false)
+      setStatus('MP4 convert failed: ' + e.message + ' - Your WebM file still works, you can download it as WebM.')
+      console.error(e)
+    }
+  }
+
   async function recordHighlightNow() {
     const clipsRaw = readyClips
     const fileCopy = getWorkingFile()
@@ -462,7 +515,11 @@ export default function Home() {
     try {
       const clips = [...clipsRaw].sort((a, b) => a.start - b.start)
       setHighlightUrl(null)
-      setStatus('Recording ONE file... Watch the small video at bottom-left - it should be MOVING now.')
+      setHighlightBlob(null)
+      setHighlightIsMp4(false)
+      const mime = getRecorderMime()
+      const isMp4 = mime.includes('mp4')
+      setStatus(`Recording ONE file in ${isMp4 ? 'MP4' : 'WebM'}... Watch the small video at bottom-left - it should be MOVING now.`)
       const video = document.createElement('video')
       video.muted = false
       video.playsInline = true
@@ -473,7 +530,8 @@ export default function Home() {
       document.body.appendChild(video)
       await new Promise((res) => { video.onloadedmetadata = res; setTimeout(res, 5000) })
       const stream = video.captureStream()
-      const rec = new MediaRecorder(stream, { mimeType: 'video/webm', videoBitsPerSecond: 2500000 })
+      const recOptions = mime ? { mimeType: mime, videoBitsPerSecond: 2500000 } : { videoBitsPerSecond: 2500000 }
+      const rec = new MediaRecorder(stream, recOptions)
       const outChunks = []
       rec.ondataavailable = e => { if (e.data.size) outChunks.push(e.data) }
       const stopped = new Promise(r => rec.onstop = r)
@@ -537,9 +595,17 @@ export default function Home() {
       try { if (rec.state !== 'inactive') rec.stop() } catch {}
       await stopped
       try { video.pause(); video.remove() } catch {}
-      const url = URL.createObjectURL(new Blob(outChunks, { type: 'video/webm' }))
+      const blobType = isMp4 ? 'video/mp4' : 'video/webm'
+      const blob = new Blob(outChunks, { type: blobType })
+      const url = URL.createObjectURL(blob)
+      setHighlightBlob(blob)
       setHighlightUrl(url)
-      setStatus(`Done! ONE highlight file - ${clips.length} clips. No seeks after Clip 1, so no drift. Skipped ${ref.current.skipped || 0} bad chunks.`)
+      setHighlightIsMp4(isMp4)
+      if (isMp4) {
+        setStatus(`Done! ONE highlight file - ${clips.length} clips, MP4 ready. Skipped ${ref.current.skipped || 0} bad chunks.`)
+      } else {
+        setStatus(`Done! ONE highlight file - ${clips.length} clips, in WebM. Tap "Convert to MP4" below for MP4. Skipped ${ref.current.skipped || 0} bad chunks.`)
+      }
     } catch (e) {
       setStatus('Highlight ERROR: ' + (e?.message || String(e)))
       console.error(e)
@@ -572,10 +638,14 @@ export default function Home() {
       {highlight && <p style={{fontSize:13, color:'green'}}>Saved in R2 as: {highlight}</p>}
       {highlightUrl && (
         <div style={{marginTop:20}}>
-          <h3>Your Highlight - ONE file:</h3>
+          <h3>Your Highlight - ONE file {highlightIsMp4 ? '(MP4)' : '(WebM)'}:</h3>
           <video src={highlightUrl} controls style={{width:'100%', borderRadius:10}} />
           <br/>
-          <a href={highlightUrl} download="highlight.webm" style={{display:'inline-block', marginTop:10, padding:'12px 20px', background:'black', color:'white', borderRadius:8, textDecoration:'none'}}>Download Highlight ⬇️</a>
+          {!highlightIsMp4 && (
+            <button onClick={convertToMp4} disabled={converting} style={{display:'inline-block', marginTop:10, marginRight:8, padding:'12px 20px', background:'#e67e00', color:'white', borderRadius:8, border:'none', fontWeight:'bold'}}>{converting ? 'Converting to MP4... Please wait' : 'Convert to MP4 🔄'}</button>
+          )}
+          <a href={highlightUrl} download={highlightIsMp4 ? 'highlight.mp4' : 'highlight.webm'} style={{display:'inline-block', marginTop:10, padding:'12px 20px', background:'black', color:'white', borderRadius:8, textDecoration:'none'}}>{highlightIsMp4 ? 'Download Highlight MP4 ⬇️' : 'Download Highlight WebM ⬇️'}</a>
+          {!highlightIsMp4 && <p style={{fontSize:12, color:'#555'}}>MP4 works in Gallery, WhatsApp, TikTok. WebM also works in Chrome. Convert takes 1-2 mins, do it on WiFi.</p>}
         </div>
       )}
     </div>
