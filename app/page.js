@@ -202,19 +202,16 @@ export default function Home() {
       setStatus(`FFmpeg ready. Cutting ${clips.length} clips with perfect sync...`)
       await ffmpeg.writeFile('input.mp4', await fetchFile(fileCopy))
 
-      // Cut each clip exactly, with -c copy (no re-encode = no drift)
       const clipFiles = []
       for (let i = 0; i < clips.length; i++) {
         const c = clips[i]
         const dur = Math.max(1, c.end - c.start)
         const outName = `clip${i}.mp4`
         setStatus(`Cutting clip ${i+1}/${clips.length} (${Math.round(c.start)}s, ${Math.round(dur)}s)...`)
-        // -ss BEFORE -i = fast accurate seek, -c copy = original audio+video untouched
         await ffmpeg.exec(['-ss', String(c.start), '-i', 'input.mp4', '-t', String(dur), '-c', 'copy', '-avoid_negative_ts', 'make_zero', outName])
         clipFiles.push(outName)
       }
 
-      // Join with concat demuxer
       const listContent = clipFiles.map(f => `file '${f}'`).join('\n')
       await ffmpeg.writeFile('list.txt', new TextEncoder().encode(listContent))
       setStatus('Joining clips into highlight.mp4...')
