@@ -121,27 +121,6 @@ export default function Home() {
     } finally { clearTimeout(t) }
   }
 
-  async function fetchWithProgress(url, label, onProg) {
-    const res = await fetch(url)
-    if (!res.ok) throw new Error('Download failed: ' + res.status)
-    const total = Number(res.headers.get('content-length') || 0)
-    const reader = res.body.getReader()
-    const chunks = []
-    let got = 0
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      chunks.push(value)
-      got += value.length
-      if (total) onProg(label + ' ' + Math.round((got / total) * 100) + '%')
-      else onProg(label + ' ' + formatSize(got) + ' downloaded...')
-    }
-    const all = new Uint8Array(got)
-    let off = 0
-    for (const c of chunks) { all.set(c, off); off += c.length }
-    return all
-  }
-
   async function generateHighlight() {
     if (!file) return alert('Choose a video first')
     try {
@@ -175,7 +154,6 @@ export default function Home() {
             setStatus(`Transcribing ${i+1}/${totalChunks} (${Math.round(start/60)}min / ${totalMins}min) try ${attempt+1}...`)
             const wav = audioBufferToWav(audioBuffer, start, Math.min(start + CHUNK_SEC, duration))
             if (!wav || wav.size < 1000) throw new Error('Audio too small')
-            // FIX: 25s timeout - never hang forever on one chunk
             const res = await fetchWithTimeout(`${WORKER}/transcribe`, { method: 'POST', body: wav }, 25000)
             const tData = await res.json()
             if (tData.error) throw new Error('Whisper: ' + tData.error)
@@ -184,7 +162,7 @@ export default function Home() {
             ok = true
           } catch (err) {
             console.log('Chunk failed', err.message)
-            if (attempt === 1) { skipped++; setStatus(`Chunk ${i+1} timed out, skipping...`); await new Promise(r => setTimeout(r, 500)) }
+            if (attempt === 1) { skipped++; await new Promise(r => setTimeout(r, 500)) }
             else { await new Promise(r => setTimeout(r, 1000)) }
           }
         }
@@ -194,7 +172,7 @@ export default function Home() {
         }
       }
       try { audioCtx.close() } catch {}
-      if (!transcript.trim()) throw new Error('No audio could be transcribed - Worker timed out on all chunks. Try again on stronger network.')
+      if (!transcript.trim()) throw new Error('No audio could be transcribed')
       setStatus('Step 3/3: Picking best moments...')
       const shortTranscript = transcript.slice(0, 12000)
       const pickRes = await fetchWithTimeout(`${WORKER}/pick`, {
@@ -220,43 +198,64 @@ export default function Home() {
         ].filter(c => c.end <= duration)
         if (!clips.length) clips = [{ start: 0, end: Math.min(20, duration) }]
       }
-      setStatus(`AI picked ${clips.length} clips. Loading FFmpeg...`)
+      setStatus(`AI picked ${clips.length} clips. Recording...`)
 
-      const { FFmpeg } = await import(/* webpackIgnore: true */ 'https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.15/+esm')
-      const { fetchFile } = await import(/* webpackIgnore: true */ 'https://cdn.jsdelivr.net/npm/@ffmpeg/util@0.12.2/+esm')
-      const base = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm'
-      setStatus('Downloading FFmpeg core (30MB, one-time)...')
-      const coreBytes = await fetchWithProgress(`${base}/ffmpeg-core.js`, 'FFmpeg core.js', s => setStatus(s))
-      const wasmBytes = await fetchWithProgress(`${base}/ffmpeg-core.wasm`, 'FFmpeg core.wasm', s => setStatus(s))
-      const coreJsBlob = URL.createObjectURL(new Blob([coreBytes], { type: 'text/javascript' }))
-      const wasmBlob = URL.createObjectURL(new Blob([wasmBytes], { type: 'application/wasm' }))
-      const ffmpeg = new FFmpeg()
-      ffmpeg.on('log', ({ message }) => console.log(message))
-      setStatus('Starting FFmpeg engine... (needs COOP/COEP headers from next.config.js)')
-      await ffmpeg.load({ coreURL: coreJsBlob, wasmURL: wasmBlob, classWorkerURL: coreJsBlob })
-      setStatus(`FFmpeg ready. Cutting ${clips.length} clips with perfect sync...`)
-      await ffmpeg.writeFile('input.mp4', await fetchFile(fileCopy))
+      // LAST WORKING METHOD: direct captureStream, no canvas, no FFmpeg, no pause between clips
+      const video = document.createElement('video')
+      video.muted = false
+      video.playsInline = true
+      video.preload = 'auto'
+      video.controls = true
+      video.src = URL.createObjectURL(fileCopy)
+      video.style.position = 'fixed'; video.style.left = '10px'; video.style.bottom = '10px'; video.style.width = '200px'; video.style.zIndex = '9999'; video.style.background = 'black'
+      document.body.appendChild(video)
+      await new Promise((res) => { video.onloadedmetadata = res; setTimeout(res, 5000) })
 
-      const clipFiles = []
+      const stream = video.captureStream()
+      const rec = new MediaRecorder(stream, { mimeType: 'video/webm', videoBitsPerSecond: 2500000 })
+      const outChunks = []
+      rec.ondataavailable = e => { if (e.data.size) outChunks.push(e.data) }
+      const stopped = new Promise(r => rec.onstop = r)
+
+      video.muted = false
+      video.currentTime = clips[0].start
+      await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
+      try { await video.play() } catch {
+        video.muted = true
+        try { await video.play() } catch {}
+        setTimeout(() => { video.muted = false }, 500)
+      }
+      await new Promise(r => setTimeout(r, 300))
+      rec.start(250)
+
       for (let i = 0; i < clips.length; i++) {
         const c = clips[i]
-        const dur = Math.max(1, c.end - c.start)
-        const outName = `clip${i}.mp4`
-        setStatus(`Cutting clip ${i+1}/${clips.length} (${Math.round(c.start)}s, ${Math.round(dur)}s)...`)
-        await ffmpeg.exec(['-ss', String(c.start), '-i', 'input.mp4', '-t', String(dur), '-c', 'copy', '-avoid_negative_ts', 'make_zero', outName])
-        clipFiles.push(outName)
+        const clipLen = c.end - c.start
+        if (i > 0) {
+          setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)...`)
+          video.currentTime = c.start
+          await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
+          if (video.paused) { try { await video.play() } catch {} }
+        } else {
+          setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)...`)
+        }
+        await new Promise(r => {
+          const startedAt = Date.now()
+          const maxWait = (clipLen + 8) * 1000
+          const check = () => {
+            if (video.currentTime >= c.end || video.ended) { r() }
+            else if (Date.now() - startedAt > maxWait) { r() }
+            else setTimeout(check, 200)
+          }
+          check()
+        })
       }
-
-      const listContent = clipFiles.map(f => `file '${f}'`).join('\n')
-      await ffmpeg.writeFile('list.txt', new TextEncoder().encode(listContent))
-      setStatus('Joining clips into highlight.mp4...')
-      await ffmpeg.exec(['-f', 'concat', '-safe', '0', '-i', 'list.txt', '-c', 'copy', 'highlight.mp4'])
-
-      const data = await ffmpeg.readFile('highlight.mp4')
-      const url = URL.createObjectURL(new Blob([data.buffer], { type: 'video/mp4' }))
+      rec.stop()
+      await stopped
+      try { video.pause(); video.remove() } catch {}
+      const url = URL.createObjectURL(new Blob(outChunks, { type: 'video/webm' }))
       setHighlightUrl(url)
-      setStatus(`Done! Highlight ready - ${clips.length} clips (FFmpeg cut, perfect sync, .mp4). Skipped ${skipped} bad chunks.`)
-      try { await ffmpeg.terminate() } catch {}
+      setStatus(`Done! Highlight ready - ${clips.length} clips from full ${totalMins}min video. Skipped ${skipped} bad chunks. Watch below.`)
     } catch (e) {
       setStatus('Highlight ERROR: ' + (e?.message || String(e)))
       console.error(e)
@@ -267,7 +266,7 @@ export default function Home() {
     <div style={{ maxWidth:500, margin:'40px auto', padding:20, fontFamily:'sans-serif' }}>
       <h1>VideoHighlighter 🎬</h1>
       <p>Upload a 2hr video. Get a 30s - 3min highlight.</p>
-      <p style={{ fontSize:13, color:'#555' }}>Fast mode: decodes audio without playing. FFmpeg cut = perfect sync + .mp4.</p>
+      <p style={{ fontSize:13, color:'#555' }}>Fast mode: decodes audio without playing. Works on mobile.</p>
       <input type="file" accept="video/*" onChange={e=>{ setFile(e.target.files[0]); setProgress(0); setStatus(''); setHighlightUrl(null) }} />
       {file && <p style={{fontSize:14}}>Selected: {file.name} - {formatSize(file.size)}</p>}
       <br/>
@@ -286,7 +285,7 @@ export default function Home() {
           <h3>Your Highlight:</h3>
           <video src={highlightUrl} controls style={{width:'100%', borderRadius:10}} />
           <br/>
-          <a href={highlightUrl} download="highlight.mp4" style={{display:'inline-block', marginTop:10, padding:'12px 20px', background:'black', color:'white', borderRadius:8, textDecoration:'none'}}>Download Highlight ⬇️</a>
+          <a href={highlightUrl} download="highlight.webm" style={{display:'inline-block', marginTop:10, padding:'12px 20px', background:'black', color:'white', borderRadius:8, textDecoration:'none'}}>Download Highlight ⬇️</a>
         </div>
       )}
     </div>
