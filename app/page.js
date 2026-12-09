@@ -112,6 +112,15 @@ export default function Home() {
     return new Blob([wavBuffer], { type: 'audio/wav' })
   }
 
+  async function fetchWithTimeout(url, options, ms) {
+    const ctrl = new AbortController()
+    const t = setTimeout(() => ctrl.abort(), ms)
+    try {
+      const r = await fetch(url, { ...options, signal: ctrl.signal })
+      return r
+    } finally { clearTimeout(t) }
+  }
+
   async function fetchWithProgress(url, label, onProg) {
     const res = await fetch(url)
     if (!res.ok) throw new Error('Download failed: ' + res.status)
@@ -159,14 +168,15 @@ export default function Home() {
       let skipped = 0
       for (let i = 0; i < totalChunks; i++) {
         const start = i * CHUNK_SEC
-        setStatus(`Transcribing ${i+1}/${totalChunks} (${Math.round(start/60)}min / ${totalMins}min)...`)
         let text = ''
         let ok = false
         for (let attempt = 0; attempt < 2 && !ok; attempt++) {
           try {
+            setStatus(`Transcribing ${i+1}/${totalChunks} (${Math.round(start/60)}min / ${totalMins}min) try ${attempt+1}...`)
             const wav = audioBufferToWav(audioBuffer, start, Math.min(start + CHUNK_SEC, duration))
             if (!wav || wav.size < 1000) throw new Error('Audio too small')
-            const res = await fetch(`${WORKER}/transcribe`, { method: 'POST', body: wav })
+            // FIX: 25s timeout - never hang forever on one chunk
+            const res = await fetchWithTimeout(`${WORKER}/transcribe`, { method: 'POST', body: wav }, 25000)
             const tData = await res.json()
             if (tData.error) throw new Error('Whisper: ' + tData.error)
             text = tData.text || tData.result?.text || ''
@@ -174,7 +184,8 @@ export default function Home() {
             ok = true
           } catch (err) {
             console.log('Chunk failed', err.message)
-            if (attempt === 1) { skipped++; await new Promise(r => setTimeout(r, 300)) }
+            if (attempt === 1) { skipped++; setStatus(`Chunk ${i+1} timed out, skipping...`); await new Promise(r => setTimeout(r, 500)) }
+            else { await new Promise(r => setTimeout(r, 1000)) }
           }
         }
         if (ok) {
@@ -183,13 +194,13 @@ export default function Home() {
         }
       }
       try { audioCtx.close() } catch {}
-      if (!transcript.trim()) throw new Error('No audio could be transcribed')
+      if (!transcript.trim()) throw new Error('No audio could be transcribed - Worker timed out on all chunks. Try again on stronger network.')
       setStatus('Step 3/3: Picking best moments...')
       const shortTranscript = transcript.slice(0, 12000)
-      const pickRes = await fetch(`${WORKER}/pick`, {
+      const pickRes = await fetchWithTimeout(`${WORKER}/pick`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ transcript: shortTranscript })
-      })
+      }, 30000)
       const pickData = await pickRes.json()
       let pickText = pickData.response || pickData.result?.response || JSON.stringify(pickData)
       const match = pickText.match(/\{[\s\S]*\}/)
@@ -211,7 +222,6 @@ export default function Home() {
       }
       setStatus(`AI picked ${clips.length} clips. Loading FFmpeg...`)
 
-      // --- FFmpeg CUT ONLY: no fallback, no gluing WebMs together ---
       const { FFmpeg } = await import(/* webpackIgnore: true */ 'https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.15/+esm')
       const { fetchFile } = await import(/* webpackIgnore: true */ 'https://cdn.jsdelivr.net/npm/@ffmpeg/util@0.12.2/+esm')
       const base = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm'
