@@ -206,9 +206,7 @@ export default function Home() {
       video.currentTime = segStart
       await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
       video.playbackRate = 2
-      // This play() is now called from YOUR tap chain, so Chrome allows it
       try { await video.play() } catch { video.muted = true; await video.play(); setTimeout(() => { video.muted = false }, 500) }
-      // VERIFY it is really moving - if not, stop and tell user instead of recording silence
       const t0 = video.currentTime
       await new Promise(r => setTimeout(r, 1000))
       if (video.paused || video.currentTime === t0) {
@@ -290,7 +288,6 @@ export default function Home() {
     return clips
   }
 
-  // STEP 1: Fast path only. If decode fails, STOP and ask for a tap - do NOT auto-start low-memory.
   async function generateHighlight() {
     const workingFile = getWorkingFile()
     if (!workingFile) return alert('Choose a video first')
@@ -315,8 +312,6 @@ export default function Home() {
         audioBuffer = await audioCtx.decodeAudioData(arrayBuf)
       } catch (decodeErr) {
         try { audioCtx.close() } catch {}
-        // FIX: Do NOT auto-start low-memory here - gesture is lost, video will freeze.
-        // Ask user for a fresh tap to unlock video playback.
         setNeedLowMemoryTap(true)
         setStatus(`Decode too big for phone memory (${totalMins} mins). Tap the ORANGE "Start Low-Memory" button below - that tap unlocks video playback.`)
         return
@@ -361,7 +356,6 @@ export default function Home() {
     }
   }
 
-  // STEP 1b: Called DIRECTLY from user's tap - so video.play() is allowed in low-memory mode
   async function startLowMemoryTranscribe() {
     const fileCopy = getWorkingFile()
     const duration = ref.current.duration
@@ -381,11 +375,14 @@ export default function Home() {
     }
   }
 
+  // FIX: No more seeks after Clip 1. Fast-forward at 8x between clips, pause recorder in gaps.
   async function recordHighlightNow() {
-    const clips = readyClips
+    const clipsRaw = readyClips
     const fileCopy = getWorkingFile()
-    if (!clips || !fileCopy) return alert('Tap Generate Highlight first')
+    if (!clipsRaw || !fileCopy) return alert('Tap Generate Highlight first')
     try {
+      // Sort clips by start, so fast-forward only goes forward
+      const clips = [...clipsRaw].sort((a, b) => a.start - b.start)
       setHighlightUrl(null)
       setStatus('Recording ONE file... Watch the small video at bottom-left - it should be MOVING now.')
       const video = document.createElement('video')
@@ -402,8 +399,11 @@ export default function Home() {
       const outChunks = []
       rec.ondataavailable = e => { if (e.data.size) outChunks.push(e.data) }
       const stopped = new Promise(r => rec.onstop = r)
+
+      // ONLY ONE SEEK in the whole recording - to Clip 1. This is the one that was perfect.
       video.currentTime = clips[0].start
       await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
+      video.playbackRate = 1
       try { await video.play() } catch { video.muted = true; await video.play(); setTimeout(() => { video.muted = false }, 500) }
       const t0 = video.currentTime
       await new Promise(r => setTimeout(r, 1000))
@@ -414,25 +414,48 @@ export default function Home() {
       }
       await new Promise(r => setTimeout(r, 300))
       rec.start(250)
+
       for (let i = 0; i < clips.length; i++) {
         const c = clips[i]
         const clipLen = c.end - c.start
         if (i > 0) {
-          setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)...`)
-          video.currentTime = c.start
-          await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
+          // GAP: pause recorder, fast-forward at 8x to next clip - NO SEEK, NO LAG
+          const gapSec = c.start - clips[i-1].end
+          setStatus(`Fast-forwarding ${Math.round(gapSec)}s to clip ${i+1}/${clips.length} at 8x (not recording gap)...`)
+          try { if (rec.state === 'recording') rec.pause() } catch {}
+          video.playbackRate = 8
           if (video.paused) { try { await video.play() } catch {} }
-          const settleStart = Date.now()
-          while (video.currentTime < c.start + 0.3 && Date.now() - settleStart < 2000) {
-            await new Promise(r => setTimeout(r, 100))
+          // Wait until we are just before next clip start
+          await new Promise(r => {
+            const check = () => {
+              if (video.currentTime >= c.start - 0.2 || video.ended) { r() }
+              else setTimeout(check, 100)
+            }
+            check()
+          })
+          // Back to normal speed, let video settle, then resume recording
+          video.playbackRate = 1
+          await new Promise(r => setTimeout(r, 300))
+          // Small nudge: ensure we are at/after start, not before
+          if (video.currentTime < c.start) {
+            await new Promise(r => {
+              const check = () => {
+                if (video.currentTime >= c.start) { r() }
+                else setTimeout(check, 100)
+              }
+              check()
+            })
           }
+          try { if (rec.state === 'paused') rec.resume() } catch {}
           await new Promise(r => setTimeout(r, 200))
+          setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)...`)
         } else {
           setStatus(`Recording highlight clip ${i+1}/${clips.length} (${Math.round(c.start)}s)...`)
         }
+        // Record this clip at 1x until its end
         await new Promise(r => {
           const startedAt = Date.now()
-          const maxWait = (clipLen + 8) * 1000
+          const maxWait = (clipLen + 10) * 1000
           const check = () => {
             if (video.currentTime >= c.end || video.ended) { r() }
             else if (Date.now() - startedAt > maxWait) { r() }
@@ -441,12 +464,12 @@ export default function Home() {
           check()
         })
       }
-      rec.stop()
+      try { if (rec.state !== 'inactive') rec.stop() } catch {}
       await stopped
       try { video.pause(); video.remove() } catch {}
       const url = URL.createObjectURL(new Blob(outChunks, { type: 'video/webm' }))
       setHighlightUrl(url)
-      setStatus(`Done! ONE highlight file - ${clips.length} clips. Skipped ${ref.current.skipped || 0} bad chunks.`)
+      setStatus(`Done! ONE highlight file - ${clips.length} clips. No seeks after Clip 1, so no drift. Skipped ${ref.current.skipped || 0} bad chunks.`)
     } catch (e) {
       setStatus('Highlight ERROR: ' + (e?.message || String(e)))
       console.error(e)
