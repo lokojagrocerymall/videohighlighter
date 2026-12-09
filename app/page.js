@@ -190,14 +190,23 @@ export default function Home() {
       }
       setStatus(`AI picked ${clips.length} clips. Loading FFmpeg (one-time, ~30s)...`)
 
-      // --- FFmpeg CUT MODE: webpackIgnore so Vercel build does NOT try to bundle the CDN URL ---
+      // --- FFmpeg CUT MODE: fetch core as Blob URLs (same-origin) so Worker is allowed ---
       const { FFmpeg } = await import(/* webpackIgnore: true */ 'https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.15/+esm')
       const { fetchFile } = await import(/* webpackIgnore: true */ 'https://cdn.jsdelivr.net/npm/@ffmpeg/util@0.12.2/+esm')
+      const base = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm'
+      const [coreJsRes, wasmRes] = await Promise.all([
+        fetch(`${base}/ffmpeg-core.js`),
+        fetch(`${base}/ffmpeg-core.wasm`),
+      ])
+      if (!coreJsRes.ok || !wasmRes.ok) throw new Error('Could not download FFmpeg core')
+      const coreJsBlob = URL.createObjectURL(new Blob([await coreJsRes.text()], { type: 'text/javascript' }))
+      const wasmBlob = URL.createObjectURL(new Blob([await wasmRes.arrayBuffer()], { type: 'application/wasm' }))
       const ffmpeg = new FFmpeg()
       ffmpeg.on('log', ({ message }) => console.log(message))
       await ffmpeg.load({
-        coreURL: 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm/ffmpeg-core.js',
-        wasmURL: 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm/ffmpeg-core.wasm',
+        coreURL: coreJsBlob,
+        wasmURL: wasmBlob,
+        classWorkerURL: coreJsBlob,
       })
       setStatus(`FFmpeg ready. Cutting ${clips.length} clips with perfect sync...`)
       await ffmpeg.writeFile('input.mp4', await fetchFile(fileCopy))
