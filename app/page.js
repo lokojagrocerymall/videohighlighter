@@ -213,7 +213,6 @@ export default function Home() {
     setReadyClips(null)
     setNeedLowMemoryTap(false)
     setStatus('Locking file in... do not leave this page.')
-    // FIX: Don't copy 206MB file with arrayBuffer() - that alone OOMs the browser. Just keep the File reference.
     ref.current.fileCopy = picked
     ref.current.fileName = picked.name
     setStatus('File locked in ✅ Ready. Tap Generate Highlight.')
@@ -347,21 +346,33 @@ export default function Home() {
     document.body.appendChild(video)
     await new Promise((res) => { video.onloadedmetadata = res; setTimeout(res, 5000) })
     const audioCtx = new (window.AudioContext || window.webkitAudioContext)()
+    // FIX: Don't trust captureStream() before play - in many browsers it returns video-only, no audio track yet.
+    // Use MediaElementSource -> Destination as PRIMARY (universal), fallback to captureStream if that fails.
     let stream = null
+    let audioTracks = []
     try {
-      if (video.captureStream) stream = video.captureStream()
-      else if (video.mozCaptureStream) stream = video.mozCaptureStream()
-    } catch {}
-    if (!stream) {
+      const src = audioCtx.createMediaElementSource(video)
+      const dest = audioCtx.createMediaStreamDestination()
+      src.connect(dest)
+      src.connect(audioCtx.destination)
+      stream = dest.stream
+      audioTracks = stream.getAudioTracks()
+    } catch (e1) {
       try {
-        const src = audioCtx.createMediaElementSource(video)
-        const dest = audioCtx.createMediaStreamDestination()
-        src.connect(dest); src.connect(audioCtx.destination)
-        stream = dest.stream
-      } catch (e) { video.remove(); throw new Error('This browser blocks audio capture.') }
+        if (video.captureStream) stream = video.captureStream()
+        else if (video.mozCaptureStream) stream = video.mozCaptureStream()
+        audioTracks = stream ? stream.getAudioTracks() : []
+      } catch {}
     }
-    const audioTracks = stream.getAudioTracks()
-    if (!audioTracks.length) { video.remove(); throw new Error('No audio track found') }
+    // If primary gave no audio (e.g. source already used), try captureStream as second chance
+    if (!audioTracks.length) {
+      try {
+        await audioCtx.resume()
+        const s2 = video.captureStream ? video.captureStream() : video.mozCaptureStream ? video.mozCaptureStream() : null
+        if (s2 && s2.getAudioTracks().length) { stream = s2; audioTracks = s2.getAudioTracks() }
+      } catch {}
+    }
+    if (!audioTracks.length) { video.remove(); throw new Error('No audio track found - try tapping Play on the small video first, then tap Low-Memory again.') }
     const audioOnly = new MediaStream(audioTracks)
     const results = []
     let skipped = 0
@@ -374,7 +385,7 @@ export default function Home() {
       video.currentTime = segStart
       await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
       video.playbackRate = 2
-      try { await video.play() } catch { video.muted = true; await video.play(); setTimeout(() => { video.muted = false }, 500) }
+      try { await audioCtx.resume(); await video.play() } catch { video.muted = true; await video.play(); setTimeout(() => { video.muted = false }, 500) }
       const t0 = video.currentTime
       await new Promise(r => setTimeout(r, 1000))
       if (video.paused || video.currentTime === t0) { try { video.remove() } catch {}; throw new Error('Video is blocked. Tap the small video to PLAY it, then tap Low-Memory again.') }
@@ -458,8 +469,6 @@ export default function Home() {
       try { URL.revokeObjectURL(tmpVideo.src) } catch {}
       const totalMins = Math.round(duration / 60)
       ref.current.duration = duration; ref.current.totalMins = totalMins
-      // FIX: Long videos MUST NOT use decodeAudioData - 58 mins = 1.2GB PCM = browser killed. 2hrs = 2.5GB.
-      // Auto-route >15 mins OR >50MB straight to Low-Memory streaming mode. No crash, no OOM.
       if (duration > 900 || (fileCopy && fileCopy.size > 50 * 1024 * 1024)) {
         setNeedLowMemoryTap(true)
         setStatus(`Long video detected (${totalMins} mins, ${formatSize(fileCopy.size)}). Using Low-Memory streaming mode - no full decode, so browser won't close. Tap ORANGE "Start Low-Memory" below.`)
