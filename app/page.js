@@ -106,8 +106,6 @@ export default function Home() {
     return clips
   }
 
-  // FIXED: Proper MP4 box-walk patch. Walks moov -> mvhd, trak -> tkhd, mdia -> mdhd and rewrites ALL durations.
-  // Gallery reads mdhd/tkhd, not just mvhd - that's why it still said 00:03.
   async function patchMp4DurationFast(blob, totalSeconds) {
     try {
       const buf = await blob.arrayBuffer()
@@ -120,7 +118,6 @@ export default function Home() {
         if (size === 0) return buf.byteLength - off
         return size
       }
-      // Recursively walk boxes
       function walk(start, end) {
         let off = start
         while (off + 8 <= end) {
@@ -145,11 +142,9 @@ export default function Home() {
             }
           } else if (type === 'tkhd') {
             const version = bytes[contentStart]
-            // Use 1000 timescale for tkhd, Gallery uses this too
             if (version === 0) {
               const durationOff = contentStart + 4 + 4 + 4 + 4 + 4
               view.setUint32(durationOff, Math.floor(1000 * totalSeconds))
-              // Also patch width/height if they are 0 - keep original
             } else {
               const durationOff = contentStart + 4 + 8 + 8 + 4 + 4
               view.setUint32(durationOff, 0)
@@ -170,7 +165,6 @@ export default function Home() {
               }
             }
           }
-          // Recurse into container boxes
           if (['moov', 'trak', 'mdia', 'minf', 'stbl'].includes(type)) {
             walk(contentStart, contentEnd)
           }
@@ -188,7 +182,6 @@ export default function Home() {
   function downloadHighlight() {
     if (!highlightUrl) return
     setStatus('Freeing memory for download... please wait 2s, then download will start. Do not tap again.')
-    // FIX: Browser crash on Download = OOM. Pause preview, free original 133MB fileCopy + transcript + clips BEFORE download so browser has RAM to copy the blob.
     try {
       const videos = document.querySelectorAll('video')
       videos.forEach(v => { try { v.pause(); v.removeAttribute('src'); v.load() } catch {} })
@@ -197,7 +190,6 @@ export default function Home() {
     setFile(null)
     setTranscriptPreview('')
     setReadyClips(null)
-    // Let GC run, then trigger download with only the highlight blob left in memory
     setTimeout(() => {
       const a = document.createElement('a')
       a.href = highlightUrl
@@ -556,22 +548,26 @@ export default function Home() {
       video.src = URL.createObjectURL(fileCopy)
       video.style.position = 'fixed'; video.style.left = '10px'; video.style.bottom = '10px'; video.style.width = '200px'; video.style.zIndex = '9999'; video.style.background = 'black'
       document.body.appendChild(video)
-      // FIXED RESOLUTION: Wait for real dimensions, force min 720 on long side, keep portrait aspect
       await new Promise((res) => { video.onloadedmetadata = res; setTimeout(res, 5000) })
       let vw = video.videoWidth || 0
       let vh = video.videoHeight || 0
-      // If browser reports 0 / tiny, wait one frame and re-read
       if (vw < 100 || vh < 100) {
         await new Promise(r => setTimeout(r, 500))
         vw = video.videoWidth || 720
         vh = video.videoHeight || 1280
       }
-      const isPortrait = vh > vw
-      let cw, ch
-      if (isPortrait) { ch = 1280; cw = Math.round(1280 * vw / vh) } else { cw = 1280; ch = Math.round(1280 * vh / vw) }
-      // FIX: H.264 requires even dimensions. 721x1280 breaks encoder -> 51KB file that won't play. Force even.
-      cw = Math.max(360, Math.round(cw / 2) * 2)
-      ch = Math.max(360, Math.round(ch / 2) * 2)
+      // FIX: Keep ORIGINAL resolution. Don't upscale small video to 1280 - that makes it blurry AND bigger.
+      // If original is 360x640, keep 360x640. Same sharpness as original, much smaller file.
+      let cw = vw
+      let ch = vh
+      // Cap at 720p max for very large videos, but NEVER upscale small ones
+      if (Math.max(cw, ch) > 1280) {
+        const scale = 1280 / Math.max(cw, ch)
+        cw = Math.round(cw * scale)
+        ch = Math.round(ch * scale)
+      }
+      cw = Math.max(160, Math.round(cw / 2) * 2)
+      ch = Math.max(160, Math.round(ch / 2) * 2)
       const canvas = document.createElement('canvas')
       canvas.width = cw
       canvas.height = ch
@@ -603,9 +599,9 @@ export default function Home() {
       const videoTracks = canvasStream.getVideoTracks()
       const audioTracks = audioStream ? audioStream.getAudioTracks() : []
       const combined = new MediaStream([...videoTracks, ...audioTracks])
-      // FIX: Don't use fixed 5 Mbps (45x original). Use original video's bitrate so highlight is SMALLER than original, not 3x bigger.
+      // FIX: Use original bitrate, no 500k floor. If original is 150kbps, use 150kbps - not 500kbps.
       const origBitrate = Math.floor((fileCopy.size * 8) / Math.max(1, ref.current.duration || 60))
-      const smartBitrate = Math.min(1500000, Math.max(500000, origBitrate * 1.5))
+      const smartBitrate = Math.min(800000, Math.max(150000, origBitrate))
       const recOptions = mime ? { mimeType: mime, videoBitsPerSecond: smartBitrate } : { videoBitsPerSecond: smartBitrate }
       const rec = new MediaRecorder(combined, recOptions)
       const outChunks = []
@@ -648,7 +644,6 @@ export default function Home() {
       await stopped
       try { cancelAnimationFrame(rafId); video.pause(); video.remove(); canvas.remove(); audioCtx.close() } catch {}
       let blob = new Blob(outChunks, { type: isMp4 ? 'video/mp4' : 'video/webm' })
-      // FIX: Free outChunks immediately after Blob creation - otherwise we hold 2 copies (chunks + blob) = OOM on Download
       outChunks.length = 0
       if (isMp4) { setStatus('Fixing timer instantly (patching ALL duration boxes, 2s)...'); blob = await patchMp4DurationFast(blob, totalHighlightSec) }
       const url = URL.createObjectURL(blob)
