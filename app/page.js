@@ -555,8 +555,9 @@ export default function Home() {
       const isPortrait = vh > vw
       let cw, ch
       if (isPortrait) { ch = 1280; cw = Math.round(1280 * vw / vh) } else { cw = 1280; ch = Math.round(1280 * vh / vw) }
-      // Never go below 720 on long side, never use the 80px bug size
-      cw = Math.max(360, cw); ch = Math.max(360, ch)
+      // FIX: H.264 requires even dimensions. 721x1280 breaks encoder -> 51KB file that won't play. Force even.
+      cw = Math.max(360, Math.round(cw / 2) * 2)
+      ch = Math.max(360, Math.round(ch / 2) * 2)
       const canvas = document.createElement('canvas')
       canvas.width = cw
       canvas.height = ch
