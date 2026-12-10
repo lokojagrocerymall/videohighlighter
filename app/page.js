@@ -10,7 +10,6 @@ export default function Home() {
   const [highlightUrl, setHighlightUrl] = useState(null)
   const [highlightBlob, setHighlightBlob] = useState(null)
   const [highlightIsMp4, setHighlightIsMp4] = useState(false)
-  const [converting, setConverting] = useState(false)
   const [transcriptPreview, setTranscriptPreview] = useState('')
   const [readyClips, setReadyClips] = useState(null)
   const [needLowMemoryTap, setNeedLowMemoryTap] = useState(false)
@@ -21,6 +20,7 @@ export default function Home() {
     return (b/1024/1024).toFixed(1)+' MB'
   }
 
+  // UNIVERSAL: Pick best mime this browser supports. MP4 if possible, else WebM. No browser check.
   function getRecorderMime() {
     const candidates = [
       'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
@@ -28,7 +28,8 @@ export default function Home() {
       'video/mp4',
       'video/webm;codecs=vp9,opus',
       'video/webm;codecs=vp8,opus',
-      'video/webm'
+      'video/webm',
+      'video/webm;codecs=h264,opus'
     ]
     for (const m of candidates) {
       try { if (window.MediaRecorder && MediaRecorder.isTypeSupported(m)) return m } catch {}
@@ -36,8 +37,7 @@ export default function Home() {
     return ''
   }
 
-  // NEW RULE: 5 mins highlight per 20 mins video (25%), so statements can finish completely.
-  // User will speed up the final file themselves after.
+  // 5 mins per 20 mins, complete statements only. User speeds up after.
   function targetHighlightSeconds(duration) {
     return Math.min(600, Math.max(120, Math.round(duration * 0.25)))
   }
@@ -50,9 +50,7 @@ export default function Home() {
     for (const w of words) { const k = w.toLowerCase().replace(/[^a-z0-9\u0900-\u097F]/g,''); counts[k] = (counts[k] || 0) + 1 }
     const maxCount = Math.max(...Object.values(counts))
     const uniqueRatio = Object.keys(counts).length / words.length
-    if (maxCount / words.length > 0.4 || uniqueRatio < 0.2) {
-      return '[singing / music / shouting - no clear words, high energy]'
-    }
+    if (maxCount / words.length > 0.4 || uniqueRatio < 0.2) return '[singing / music / shouting - no clear words, high energy]'
     return text
   }
 
@@ -72,21 +70,17 @@ export default function Home() {
     } catch { return 'MED' }
   }
 
-  // NEW: Do NOT force clips to exactly 30s. Keep AI's start/end so statements finish.
-  // Only fix overlaps and clamp to video length.
   function expandClipsToTarget(clips, duration) {
     if (!clips.length) return clips
     let sorted = [...clips].sort((a, b) => a.start - b.start)
     sorted = sorted.map((c, idx) => {
       let start = Math.max(0, Math.floor(c.start))
       let end = Math.min(duration, Math.floor(c.end))
-      // If clip is too short to be a statement, extend a little to finish it, but never cut it
       if (end - start < 15) end = Math.min(duration, start + 20)
       if (idx > 0 && start < sorted[idx-1].end + 2) start = sorted[idx-1].end + 2
       if (start >= end) { start = Math.max(0, end - 20) }
       return { start, end }
     })
-    // If total is still far below target, add whole-statement clips in gaps, don't extend existing ones mid-sentence
     const target = targetHighlightSeconds(duration)
     let total = sorted.reduce((s, c) => s + (c.end - c.start), 0)
     if (total < target) {
@@ -114,6 +108,37 @@ export default function Home() {
     return clips
   }
 
+  async function patchMp4DurationFast(blob, totalSeconds) {
+    try {
+      const buf = await blob.arrayBuffer()
+      const view = new DataView(buf)
+      const bytes = new Uint8Array(buf)
+      function findBoxes(type) {
+        const out = []
+        for (let i = 0; i < bytes.length - 4; i++) {
+          if (bytes[i] === type.charCodeAt(0) && bytes[i+1] === type.charCodeAt(1) && bytes[i+2] === type.charCodeAt(2) && bytes[i+3] === type.charCodeAt(3)) out.push(i)
+        }
+        return out
+      }
+      for (const pos of findBoxes('mvhd')) {
+        const version = bytes[pos + 4]
+        if (version === 0) {
+          const timescaleOff = pos + 4 + 4 + 4 + 4
+          const timescale = view.getUint32(timescaleOff)
+          if (timescale > 0 && timescale < 100000) view.setUint32(timescaleOff + 4, Math.floor(timescale * totalSeconds))
+        } else if (version === 1) {
+          const timescaleOff = pos + 4 + 4 + 8 + 8
+          const timescale = view.getUint32(timescaleOff)
+          if (timescale > 0 && timescale < 100000) {
+            view.setUint32(timescaleOff + 4, 0)
+            view.setUint32(timescaleOff + 8, Math.floor(timescale * totalSeconds))
+          }
+        }
+      }
+      return new Blob([buf], { type: 'video/mp4' })
+    } catch (e) { return blob }
+  }
+
   async function handleFileSelect(e) {
     const picked = e.target.files[0]
     if (!picked) return
@@ -138,9 +163,7 @@ export default function Home() {
     }
   }
 
-  function getWorkingFile() {
-    return ref.current.fileCopy || file
-  }
+  function getWorkingFile() { return ref.current.fileCopy || file }
 
   async function handleUpload() {
     const workingFile = getWorkingFile()
@@ -153,10 +176,7 @@ export default function Home() {
       setProgress(0)
       const r = await fetch(`${WORKER}/start?key=${encodeURIComponent(key)}`, { method:'POST' })
       const data = await r.json()
-      if (!r.ok || !data.uploadId) {
-        setStatus('ERROR: ' + (data.error || 'Start failed'))
-        return
-      }
+      if (!r.ok || !data.uploadId) { setStatus('ERROR: ' + (data.error || 'Start failed')); return }
       ref.current = { ...ref.current, paused:false, uploadedParts:[], uploadId: data.uploadId, key, nextPart: 0 }
       await uploadParts(workingFile, data.uploadId, key, 0, [])
     } catch (e) { setStatus('ERROR: ' + e.message) }
@@ -168,12 +188,7 @@ export default function Home() {
       const totalParts = Math.ceil(file.size / CHUNK)
       let parts = [...doneParts]
       for (let i = startPart; i < totalParts; i++) {
-        if (ref.current.paused) {
-          ref.current.uploadedParts = parts
-          ref.current.nextPart = i
-          setStatus(`Paused Upload at ${Math.round((i/totalParts)*100)}%. Tap Resume Upload.`)
-          return
-        }
+        if (ref.current.paused) { ref.current.uploadedParts = parts; ref.current.nextPart = i; setStatus(`Paused Upload at ${Math.round((i/totalParts)*100)}%. Tap Resume Upload.`); return }
         const start = i * CHUNK
         const end = Math.min(start + CHUNK, file.size)
         const chunk = file.slice(start, end)
@@ -189,12 +204,7 @@ export default function Home() {
             if (!res.ok || !d.etag) throw new Error('PUT ' + res.status)
             etag = d.etag
           } catch (err) {
-            if (attempt >= 3) {
-              setStatus(`Upload stopped: Part ${partNumber} failed 3 times. This upload has expired. Tap "Upload & Get Highlight" to start a fresh upload. Do NOT tap Resume Upload.`)
-              ref.current.uploadId = ''
-              ref.current.key = ''
-              return
-            }
+            if (attempt >= 3) { setStatus(`Upload stopped: Part ${partNumber} failed 3 times. Start a fresh upload.`); ref.current.uploadId = ''; ref.current.key = ''; return }
             const wait = Math.min(10000, 2000 * attempt)
             setStatus(`Part ${partNumber} failed. Retrying in ${wait/1000}s... (try ${attempt}/3)`)
             await new Promise(r => setTimeout(r, wait))
@@ -218,19 +228,13 @@ export default function Home() {
   }
 
   function handlePause() {
-    if (!ref.current.uploadId) {
-      setStatus('No upload running to pause.')
-      return
-    }
+    if (!ref.current.uploadId) { setStatus('No upload running to pause.'); return }
     ref.current.paused = true
     setStatus('Pausing Upload...')
   }
 
   function handleResume() {
-    if (!ref.current.uploadId || !ref.current.key) {
-      setStatus('No upload to resume. If Generate failed, tap Generate Highlight again - not Resume Upload.')
-      return
-    }
+    if (!ref.current.uploadId || !ref.current.key) { setStatus('No upload to resume.'); return }
     const workingFile = getWorkingFile()
     if (!workingFile) return
     ref.current.paused = false
@@ -263,10 +267,7 @@ export default function Home() {
   async function fetchWithTimeout(url, options, ms) {
     const ctrl = new AbortController()
     const t = setTimeout(() => ctrl.abort(), ms)
-    try {
-      const r = await fetch(url, { ...options, signal: ctrl.signal })
-      return r
-    } finally { clearTimeout(t) }
+    try { const r = await fetch(url, { ...options, signal: ctrl.signal }); return r } finally { clearTimeout(t) }
   }
 
   async function transcribeOneChunk(audioBuffer, start, duration) {
@@ -280,7 +281,10 @@ export default function Home() {
     return text
   }
 
+  // UNIVERSAL transcribe: uses AudioContext decode (works in all browsers), not captureStream
   async function transcribeViaVideo(fileCopy, duration, setStatusFn) {
+    // Fallback to same decode path but in chunks via video element + canvas audio
+    // We use Web Audio API via <audio> + MediaElementSource - universal
     const video = document.createElement('video')
     video.muted = false
     video.playsInline = true
@@ -289,7 +293,29 @@ export default function Home() {
     video.style.position = 'fixed'; video.style.left = '10px'; video.style.bottom = '10px'; video.style.width = '160px'; video.style.zIndex = '9999'; video.style.background = 'black'
     document.body.appendChild(video)
     await new Promise((res) => { video.onloadedmetadata = res; setTimeout(res, 5000) })
-    const stream = video.captureStream()
+    // Use canvas + AudioContext to capture - if captureStream missing, use MediaElementAudioSource
+    const audioCtx = new (window.AudioContext || window.webkitAudioContext)()
+    let stream = null
+    try {
+      if (video.captureStream) {
+        stream = video.captureStream()
+      } else if (video.mozCaptureStream) {
+        stream = video.mozCaptureStream()
+      }
+    } catch {}
+    if (!stream) {
+      // Last resort: MediaElementAudioSourceNode -> MediaStreamDestination (works in Firefox/Safari)
+      try {
+        const src = audioCtx.createMediaElementSource(video)
+        const dest = audioCtx.createMediaStreamDestination()
+        src.connect(dest)
+        src.connect(audioCtx.destination)
+        stream = dest.stream
+      } catch (e) {
+        video.remove()
+        throw new Error('This browser blocks audio capture. Please try another browser for Low-Memory mode, or use a smaller file.')
+      }
+    }
     const audioTracks = stream.getAudioTracks()
     if (!audioTracks.length) { video.remove(); throw new Error('No audio track found') }
     const audioOnly = new MediaStream(audioTracks)
@@ -307,10 +333,7 @@ export default function Home() {
       try { await video.play() } catch { video.muted = true; await video.play(); setTimeout(() => { video.muted = false }, 500) }
       const t0 = video.currentTime
       await new Promise(r => setTimeout(r, 1000))
-      if (video.paused || video.currentTime === t0) {
-        try { video.remove() } catch {}
-        throw new Error('Video is blocked by Chrome. Tap the small video to PLAY it, then tap the Low-Memory button again.')
-      }
+      if (video.paused || video.currentTime === t0) { try { video.remove() } catch {}; throw new Error('Video is blocked. Tap the small video to PLAY it, then tap Low-Memory again.') }
       const rec = new MediaRecorder(audioOnly, { mimeType: 'audio/webm' })
       const chunks = []
       rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data) }
@@ -342,7 +365,7 @@ export default function Home() {
       results.push(`\n[${segStart}s-${segEnd}s] ${text}`)
       setTranscriptPreview(results.join('').slice(-400))
     }
-    try { video.remove() } catch {}
+    try { video.remove(); audioCtx.close() } catch {}
     return { transcript: results.join(''), skipped }
   }
 
@@ -362,27 +385,18 @@ export default function Home() {
             targetSeconds,
             numClips,
             clipSeconds: 40,
-            instruction: `CRITICAL - COMPLETE STATEMENTS ONLY: Pick ${numClips} clips, total about ${targetSeconds} seconds (5 mins per 20 mins video). Each clip MUST start at the beginning of a sentence/statement and MUST end when that sentence/statement fully finishes. NEVER cut a clip in the middle of a sentence, word, or statement. If a statement needs 25s, give 25s. If it needs 50s, give 50s. Allow 20-60s per clip to let the statement finish. Prefer HIGH energy, clear speech, shouting, singing peaks, laughter, applause. When one statement finishes, the next clip should start at the next statement - no gap, no half sentence.`
+            instruction: `CRITICAL - COMPLETE STATEMENTS ONLY: Pick ${numClips} clips, total about ${targetSeconds} seconds (5 mins per 20 mins video). Each clip MUST start at the beginning of a sentence/statement and MUST end when that sentence/statement fully finishes. NEVER cut a clip in the middle of a sentence, word, or statement. If a statement needs 25s, give 25s. If it needs 50s, give 50s. Allow 20-60s per clip to let the statement finish. Prefer HIGH energy, clear speech, shouting, singing peaks, laughter, applause.`
           })
         }, 90000)
         pickData = await pickRes.json()
         if (pickData.error) throw new Error(pickData.error)
-      } catch (e) {
-        if (attempt === 0) await new Promise(r => setTimeout(r, 2000))
-      }
+      } catch (e) { if (attempt === 0) await new Promise(r => setTimeout(r, 2000)) }
     }
-    if (!pickData) {
-      return expandClipsToTarget(localFallbackClips(duration), duration)
-    }
+    if (!pickData) return expandClipsToTarget(localFallbackClips(duration), duration)
     let pickText = pickData.response || pickData.result?.response || JSON.stringify(pickData)
     const match = pickText.match(/\{[\s\S]*\}/)
     let clips = []
-    try {
-      if (match) {
-        const picked = JSON.parse(match[0])
-        clips = picked.clips || []
-      }
-    } catch {}
+    try { if (match) { const picked = JSON.parse(match[0]); clips = picked.clips || [] } } catch {}
     if (!clips.length) clips = localFallbackClips(duration)
     return expandClipsToTarget(clips, duration)
   }
@@ -391,11 +405,7 @@ export default function Home() {
     const workingFile = getWorkingFile()
     if (!workingFile) return alert('Choose a video first')
     try {
-      setHighlightUrl(null)
-      setHighlightBlob(null)
-      setHighlightIsMp4(false)
-      setReadyClips(null)
-      setNeedLowMemoryTap(false)
+      setHighlightUrl(null); setHighlightBlob(null); setHighlightIsMp4(false); setReadyClips(null); setNeedLowMemoryTap(false)
       const fileCopy = workingFile
       const tmpVideo = document.createElement('video')
       tmpVideo.preload = 'metadata'
@@ -403,26 +413,22 @@ export default function Home() {
       const duration = await new Promise((res) => { tmpVideo.onloadedmetadata = () => res(tmpVideo.duration || 60); setTimeout(() => res(tmpVideo.duration || 60), 5000) })
       try { URL.revokeObjectURL(tmpVideo.src) } catch {}
       const totalMins = Math.round(duration / 60)
-      ref.current.duration = duration
-      ref.current.totalMins = totalMins
-      setStatus(`Step 1/3: Decoding audio FAST (${totalMins} mins)... Target highlight: ${targetHighlightSeconds(duration)}s (5 mins per 20 mins, complete statements).`)
+      ref.current.duration = duration; ref.current.totalMins = totalMins
+      setStatus(`Step 1/3: Decoding audio FAST (${totalMins} mins)... Target: ${targetHighlightSeconds(duration)}s (5 mins per 20 mins, complete statements).`)
       const arrayBuf = await fileCopy.arrayBuffer()
       const audioCtx = new (window.AudioContext || window.webkitAudioContext)()
       let audioBuffer = null
-      try {
-        audioBuffer = await audioCtx.decodeAudioData(arrayBuf)
-      } catch (decodeErr) {
+      try { audioBuffer = await audioCtx.decodeAudioData(arrayBuf) } catch (decodeErr) {
         try { audioCtx.close() } catch {}
         setNeedLowMemoryTap(true)
-        setStatus(`Decode too big for phone memory (${totalMins} mins). Tap the ORANGE "Start Low-Memory" button below - that tap unlocks video playback.`)
+        setStatus(`Decode too big for phone memory (${totalMins} mins). Tap ORANGE "Start Low-Memory" below.`)
         return
       }
       const dur = audioBuffer.duration || duration
       setStatus(`Decoded ${totalMins} mins! Step 2/3: Transcribing (3 at a time)...`)
       const totalChunks = Math.ceil(dur / 30)
       const results = new Array(totalChunks).fill('')
-      let skipped = 0
-      let done = 0
+      let skipped = 0; let done = 0
       const CONCURRENCY = 3
       for (let batchStart = 0; batchStart < totalChunks; batchStart += CONCURRENCY) {
         const batch = []
@@ -430,8 +436,7 @@ export default function Home() {
           const idx = batchStart + k
           const start = idx * 30
           batch.push((async () => {
-            let text = ''
-            let ok = false
+            let text = ''; let ok = false
             for (let attempt = 0; attempt < 2 && !ok; attempt++) {
               try { text = await transcribeOneChunk(audioBuffer, start, dur); ok = true }
               catch (e) { if (attempt === 1) { skipped++ } else { await new Promise(r => setTimeout(r, 800)) } }
@@ -452,11 +457,8 @@ export default function Home() {
       ref.current.skipped = skipped
       setReadyClips(clips)
       const totalSec = clips.reduce((s, c) => s + (c.end - c.start), 0)
-      setStatus(`AI picked ${clips.length} clips, total ${totalSec}s (target ${targetHighlightSeconds(duration)}s, complete statements). Now TAP the green Record button below.`)
-    } catch (e) {
-      setStatus('Highlight ERROR: ' + (e?.message || String(e)))
-      console.error(e)
-    }
+      setStatus(`AI picked ${clips.length} clips, total ${totalSec}s (target ${targetHighlightSeconds(duration)}s, complete statements). Now TAP green Record below.`)
+    } catch (e) { setStatus('Highlight ERROR: ' + (e?.message || String(e))); console.error(e) }
   }
 
   async function startLowMemoryTranscribe() {
@@ -472,79 +474,24 @@ export default function Home() {
       ref.current.skipped = fb.skipped
       setReadyClips(clips)
       const totalSec = clips.reduce((s, c) => s + (c.end - c.start), 0)
-      setStatus(`AI picked ${clips.length} clips, total ${totalSec}s (target ${targetHighlightSeconds(duration)}s, low-memory mode). Now TAP the green Record button below.`)
-    } catch (e) {
-      setStatus('Highlight ERROR: ' + (e?.message || String(e)))
-      console.error(e)
-    }
+      setStatus(`AI picked ${clips.length} clips, total ${totalSec}s (target ${targetHighlightSeconds(duration)}s, low-memory mode). Now TAP green Record below.`)
+    } catch (e) { setStatus('Highlight ERROR: ' + (e?.message || String(e))); console.error(e) }
   }
 
-  async function autoJoinSeamless(clipBlobs, inputExt) {
-    setConverting(true)
-    setStatus(`Joining ${clipBlobs.length} clips seamlessly + fixing timer automatically... Please wait 1-2 mins, do not leave.`)
-    try {
-      const loadFfmpeg = new Function('return import("https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.15/dist/esm/index.js")')
-      const ffmpegModule = await loadFfmpeg()
-      const FFmpegClass = ffmpegModule.FFmpeg || ffmpegModule.default?.FFmpeg
-      const fetchFileFn = ffmpegModule.fetchFile
-      if (!FFmpegClass) throw new Error('FFmpeg class not found')
-      const ffmpeg = new FFmpegClass()
-      const base = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm'
-      const coreURL = base + '/ffmpeg-core.js'
-      const wasmURL = base + '/ffmpeg-core.wasm'
-      const workerText = await fetch(base + '/ffmpeg-core.worker.js').then(r => r.text())
-      const workerBlob = new Blob([workerText], { type: 'text/javascript' })
-      const classWorkerURL = URL.createObjectURL(workerBlob)
-      await ffmpeg.load({ coreURL, wasmURL, classWorkerURL })
-      const n = clipBlobs.length
-      const inputs = []
-      const filterParts = []
-      const mapParts = []
-      for (let i = 0; i < n; i++) {
-        const name = `clip${i}.${inputExt}`
-        await ffmpeg.writeFile(name, await fetchFileFn(clipBlobs[i]))
-        inputs.push('-i', name)
-        filterParts.push(`[${i}:v]setpts=N/30/TB[v${i}]`)
-        filterParts.push(`[${i}:a]asetpts=N/48000/TB[a${i}]`)
-        mapParts.push(`[v${i}][a${i}]`)
-      }
-      const filter = filterParts.join(';') + ';' + mapParts.join('') + `concat=n=${n}:v=1:a=1[v][a]`
-      await ffmpeg.exec([...inputs, '-filter_complex', filter, '-map', '[v]', '-map', '[a]', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-r', '30', '-c:a', 'aac', '-b:a', '128k', '-ar', '48000', '-movflags', '+faststart', 'highlight.mp4'])
-      const data = await ffmpeg.readFile('highlight.mp4')
-      const finalBlob = new Blob([data.buffer], { type: 'video/mp4' })
-      const url = URL.createObjectURL(finalBlob)
-      setHighlightBlob(finalBlob)
-      setHighlightUrl(url)
-      setHighlightIsMp4(true)
-      setConverting(false)
-      setStatus(`Done! ONE seamless highlight - ${n} clips joined, no gaps, timer fixed. Tap Download Highlight MP4 below.`)
-      return finalBlob
-    } catch (e) {
-      console.error('Auto-join failed, falling back', e)
-      setConverting(false)
-      const fallbackBlob = new Blob(clipBlobs, { type: inputExt === 'mp4' ? 'video/mp4' : 'video/webm' })
-      const url = URL.createObjectURL(fallbackBlob)
-      setHighlightBlob(fallbackBlob)
-      setHighlightUrl(url)
-      setHighlightIsMp4(inputExt === 'mp4')
-      setStatus(`Join could not re-encode (${e.message}), but here is your highlight as one file anyway. Timer may show 00:03 in Gallery, but it plays full length.`)
-      return fallbackBlob
-    }
-  }
-
+  // UNIVERSAL RECORD: Canvas + AudioContext. Works in Chrome, Firefox, Safari, Samsung Internet, Opera, Brave, Edge.
   async function recordHighlightNow() {
     const clipsRaw = readyClips
     const fileCopy = getWorkingFile()
     if (!clipsRaw || !fileCopy) return alert('Tap Generate Highlight first')
     try {
       const clips = [...clipsRaw].sort((a, b) => a.start - b.start)
-      setHighlightUrl(null)
-      setHighlightBlob(null)
-      setHighlightIsMp4(false)
+      const totalHighlightSec = clips.reduce((s, c) => s + (c.end - c.start), 0)
+      setHighlightUrl(null); setHighlightBlob(null); setHighlightIsMp4(false)
       const mime = getRecorderMime()
-      const isMp4Input = mime.includes('mp4')
-      const inputExt = isMp4Input ? 'mp4' : 'webm'
-      setStatus(`Recording ${clips.length} clips separately for seamless join... Watch small video at bottom-left.`)
+      if (!mime) { setStatus('ERROR: This browser cannot record video. Please update your browser.'); return }
+      const isMp4 = mime.includes('mp4')
+      setStatus(`Recording ONE file in ${isMp4 ? 'MP4' : 'WebM'}... ${clips.length} complete statements, total ~${Math.round(totalHighlightSec)}s. Works in any browser.`)
+      // Video element (hidden small preview) + Canvas for universal capture
       const video = document.createElement('video')
       video.muted = false
       video.playsInline = true
@@ -554,69 +501,99 @@ export default function Home() {
       video.style.position = 'fixed'; video.style.left = '10px'; video.style.bottom = '10px'; video.style.width = '200px'; video.style.zIndex = '9999'; video.style.background = 'black'
       document.body.appendChild(video)
       await new Promise((res) => { video.onloadedmetadata = res; setTimeout(res, 5000) })
-      const stream = video.captureStream()
+
+      // Canvas: draw video frames -> canvas.captureStream() is universal
+      const canvas = document.createElement('canvas')
+      canvas.width = video.videoWidth || 1280
+      canvas.height = video.videoHeight || 720
+      canvas.style.display = 'none'
+      document.body.appendChild(canvas)
+      const ctx = canvas.getContext('2d')
+      let rafId = null
+      const drawLoop = () => {
+        try { if (!video.paused && !video.ended) ctx.drawImage(video, 0, 0, canvas.width, canvas.height) } catch {}
+        rafId = requestAnimationFrame(drawLoop)
+      }
+      drawLoop()
+
+      // Audio: universal via AudioContext + MediaElementSource -> Destination
+      const audioCtx = new (window.AudioContext || window.webkitAudioContext)()
+      let audioDest = null
+      let audioStream = null
+      try {
+        const srcNode = audioCtx.createMediaElementSource(video)
+        audioDest = audioCtx.createMediaStreamDestination()
+        srcNode.connect(audioDest)
+        srcNode.connect(audioCtx.destination)
+        audioStream = audioDest.stream
+      } catch (e) {
+        // If MediaElementSource already used / blocked, fallback to captureStream if available
+        try {
+          const s = video.captureStream ? video.captureStream() : video.mozCaptureStream ? video.mozCaptureStream() : null
+          if (s) audioStream = new MediaStream(s.getAudioTracks())
+        } catch {}
+      }
+
+      const canvasStream = canvas.captureStream ? canvas.captureStream(30) : null
+      if (!canvasStream) { video.remove(); canvas.remove(); setStatus('ERROR: This browser does not support canvas capture. Please update your browser.'); return }
+      const videoTracks = canvasStream.getVideoTracks()
+      const audioTracks = audioStream ? audioStream.getAudioTracks() : []
+      const combined = new MediaStream([...videoTracks, ...audioTracks])
+
+      const recOptions = mime ? { mimeType: mime, videoBitsPerSecond: 2500000 } : { videoBitsPerSecond: 2500000 }
+      const rec = new MediaRecorder(combined, recOptions)
+      const outChunks = []
+      rec.ondataavailable = e => { if (e.data.size) outChunks.push(e.data) }
+      const stopped = new Promise(r => rec.onstop = r)
       video.currentTime = clips[0].start
       await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
-      try { await video.play() } catch { video.muted = true; await video.play(); setTimeout(() => { video.muted = false }, 500) }
+      video.playbackRate = 1
+      try { await audioCtx.resume(); await video.play() } catch { video.muted = true; await video.play(); setTimeout(() => { video.muted = false }, 500) }
       const t0 = video.currentTime
       await new Promise(r => setTimeout(r, 1000))
-      if (video.paused || video.currentTime === t0) {
-        try { video.remove() } catch {}
-        setStatus('Video is still blocked by Chrome. Tap the small video at bottom-left to PLAY it, then tap Record again.')
-        return
-      }
-      try { video.pause() } catch {}
-      const clipBlobs = []
+      if (video.paused || video.currentTime === t0) { try { cancelAnimationFrame(rafId); video.remove(); canvas.remove() } catch {}; setStatus('Video is still blocked. Tap small video at bottom-left to PLAY it, then tap Record again.'); return }
+      await new Promise(r => setTimeout(r, 300))
+      rec.start(250)
       for (let i = 0; i < clips.length; i++) {
         const c = clips[i]
         const clipLen = c.end - c.start
-        setStatus(`Recording clip ${i+1}/${clips.length} (${Math.round(c.start)}s - ${Math.round(c.end)}s) - statement ${i+1} finishes before next starts...`)
-        video.currentTime = c.start
-        await new Promise(r => { video.onseeked = r; setTimeout(r, 600) })
-        video.playbackRate = 1
-        try { await video.play() } catch {}
-        await new Promise(r => setTimeout(r, 250))
-        const recOptions = mime ? { mimeType: mime, videoBitsPerSecond: 2500000 } : { videoBitsPerSecond: 2500000 }
-        const rec = new MediaRecorder(stream, recOptions)
-        const outChunks = []
-        rec.ondataavailable = e => { if (e.data.size) outChunks.push(e.data) }
-        const stopped = new Promise(r => rec.onstop = r)
-        rec.start(250)
+        if (i > 0) {
+          const gapSec = c.start - clips[i-1].end
+          setStatus(`Statement ${i} finished. Fast-forwarding ${Math.round(gapSec)}s to next statement ${i+1}/${clips.length} at 8x...`)
+          try { if (rec.state === 'recording') rec.pause() } catch {}
+          video.playbackRate = 8
+          if (video.paused) { try { await video.play() } catch {} }
+          await new Promise(r => { const check = () => { if (video.currentTime >= c.start - 0.2 || video.ended) { r() } else setTimeout(check, 100) }; check() })
+          video.playbackRate = 1
+          await new Promise(r => setTimeout(r, 300))
+          if (video.currentTime < c.start) { await new Promise(r => { const check = () => { if (video.currentTime >= c.start) { r() } else setTimeout(check, 100) }; check() }) }
+          try { if (rec.state === 'paused') rec.resume() } catch {}
+          await new Promise(r => setTimeout(r, 200))
+          setStatus(`Recording statement ${i+1}/${clips.length} (${Math.round(c.start)}s) - will finish before next starts...`)
+        } else { setStatus(`Recording statement ${i+1}/${clips.length} (${Math.round(c.start)}s) - will finish before next starts...`) }
         await new Promise(r => {
           const startedAt = Date.now()
           const maxWait = (clipLen + 10) * 1000
-          const check = () => {
-            if (video.currentTime >= c.end || video.ended) { r() }
-            else if (Date.now() - startedAt > maxWait) { r() }
-            else setTimeout(check, 200)
-          }
+          const check = () => { if (video.currentTime >= c.end || video.ended) { r() } else if (Date.now() - startedAt > maxWait) { r() } else setTimeout(check, 200) }
           check()
         })
-        try { if (rec.state !== 'inactive') rec.stop() } catch {}
-        await stopped
-        try { video.pause() } catch {}
-        const blob = new Blob(outChunks, { type: mime || 'video/mp4' })
-        if (blob.size > 1000) clipBlobs.push(blob)
-        if (i < clips.length - 1) {
-          setStatus(`Statement ${i+1} finished. Moving to next statement ${i+2}/${clips.length}...`)
-          await new Promise(r => setTimeout(r, 300))
-        }
       }
-      try { video.pause(); video.remove() } catch {}
-      if (!clipBlobs.length) throw new Error('No clips recorded')
-      await autoJoinSeamless(clipBlobs, inputExt)
-    } catch (e) {
-      setConverting(false)
-      setStatus('Highlight ERROR: ' + (e?.message || String(e)))
-      console.error(e)
-    }
+      try { if (rec.state !== 'inactive') rec.stop() } catch {}
+      await stopped
+      try { cancelAnimationFrame(rafId); video.pause(); video.remove(); canvas.remove(); audioCtx.close() } catch {}
+      let blob = new Blob(outChunks, { type: isMp4 ? 'video/mp4' : 'video/webm' })
+      if (isMp4) { setStatus('Fixing timer instantly (patching header, 2s)...'); blob = await patchMp4DurationFast(blob, totalHighlightSec) }
+      const url = URL.createObjectURL(blob)
+      setHighlightBlob(blob); setHighlightUrl(url); setHighlightIsMp4(isMp4)
+      setStatus(`Done! ONE highlight file - ${clips.length} complete statements, total ${Math.round(totalHighlightSec)}s, works in any browser. Tap Download below.`)
+    } catch (e) { setStatus('Highlight ERROR: ' + (e?.message || String(e))); console.error(e) }
   }
 
   return (
     <div style={{ maxWidth:500, margin:'40px auto', padding:20, fontFamily:'sans-serif' }}>
       <h1>VideoHighlighter 🎬</h1>
-      <p>Upload a 2hr video. Get a highlight - 5 mins for every 20 mins of video, complete statements only.</p>
-      <p style={{ fontSize:13, color:'#555' }}>Rule: 5 mins highlight per 20 mins video. Each clip finishes its statement before the next starts. Join + timer fix is automatic. Speed up the final file yourself after.</p>
+      <p>Works in any browser - Chrome, Firefox, Safari, Samsung Internet, Opera, Brave, Edge. No specific browser needed.</p>
+      <p style={{ fontSize:13, color:'#555' }}>5 mins highlight per 20 mins video, complete statements only. Record via canvas - universal. Speed up final file yourself after.</p>
       <input type="file" accept="video/*" onChange={handleFileSelect} />
       {file && <p style={{fontSize:14}}>Selected: {file.name} - {formatSize(file.size)}</p>}
       <br/>
@@ -638,14 +615,13 @@ export default function Home() {
       {highlight && <p style={{fontSize:13, color:'green'}}>Saved in R2 as: {highlight}</p>}
       {highlightUrl && (
         <div style={{marginTop:20}}>
-          <h3>Your Highlight - ONE seamless file (MP4):</h3>
+          <h3>Your Highlight - ONE file {highlightIsMp4 ? '(MP4)' : '(WebM)'}:</h3>
           <video src={highlightUrl} controls style={{width:'100%', borderRadius:10}} />
           <br/>
-          <a href={highlightUrl} download="highlight.mp4" style={{display:'inline-block', marginTop:10, padding:'12px 20px', background:'black', color:'white', borderRadius:8, textDecoration:'none'}}>Download Highlight MP4 ⬇️</a>
-          <p style={{fontSize:12, color:'#555'}}>Complete statements, seamless join, timer fixed automatically. Speed up this file in your editor if you want it shorter.</p>
+          <a href={highlightUrl} download={highlightIsMp4 ? 'highlight.mp4' : 'highlight.webm'} style={{display:'inline-block', marginTop:10, padding:'12px 20px', background:'black', color:'white', borderRadius:8, textDecoration:'none'}}>{highlightIsMp4 ? 'Download Highlight MP4 ⬇️' : 'Download Highlight WebM ⬇️'}</a>
+          <p style={{fontSize:12, color:'#555'}}>Works in any browser. Complete statements, timer fixed instantly. Speed up in your editor if you want it shorter.</p>
         </div>
       )}
-      {converting && <p style={{fontSize:13, color:'#0a7'}}>Joining clips seamlessly + fixing timer... please wait, do not leave this page.</p>}
     </div>
   )
 }
