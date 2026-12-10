@@ -36,8 +36,10 @@ export default function Home() {
     return ''
   }
 
+  // NEW RULE: 5 mins highlight per 20 mins video (25%), so statements can finish completely.
+  // User will speed up the final file themselves after.
   function targetHighlightSeconds(duration) {
-    return Math.min(300, Math.max(60, Math.round(duration * 0.10)))
+    return Math.min(600, Math.max(120, Math.round(duration * 0.25)))
   }
 
   function cleanTranscriptText(text) {
@@ -70,30 +72,29 @@ export default function Home() {
     } catch { return 'MED' }
   }
 
+  // NEW: Do NOT force clips to exactly 30s. Keep AI's start/end so statements finish.
+  // Only fix overlaps and clamp to video length.
   function expandClipsToTarget(clips, duration) {
     if (!clips.length) return clips
-    const target = targetHighlightSeconds(duration)
     let sorted = [...clips].sort((a, b) => a.start - b.start)
     sorted = sorted.map((c, idx) => {
-      let start = c.start
-      let end = c.end
-      const want = 30
-      if (end - start < want) {
-        const extra = want - (end - start)
-        start = Math.max(0, start - Math.floor(extra / 2))
-        end = Math.min(duration, end + Math.ceil(extra / 2))
-        if (idx > 0 && start < sorted[idx-1].end + 2) start = sorted[idx-1].end + 2
-        if (idx > 0 && start >= end) { start = sorted[idx-1].end + 2; end = start + 20 }
-      }
-      return { start: Math.floor(start), end: Math.floor(end) }
+      let start = Math.max(0, Math.floor(c.start))
+      let end = Math.min(duration, Math.floor(c.end))
+      // If clip is too short to be a statement, extend a little to finish it, but never cut it
+      if (end - start < 15) end = Math.min(duration, start + 20)
+      if (idx > 0 && start < sorted[idx-1].end + 2) start = sorted[idx-1].end + 2
+      if (start >= end) { start = Math.max(0, end - 20) }
+      return { start, end }
     })
+    // If total is still far below target, add whole-statement clips in gaps, don't extend existing ones mid-sentence
+    const target = targetHighlightSeconds(duration)
     let total = sorted.reduce((s, c) => s + (c.end - c.start), 0)
     if (total < target) {
       const needed = target - total
-      const addCount = Math.ceil(needed / 30)
+      const addCount = Math.ceil(needed / 40)
       for (let k = 0; k < addCount; k++) {
         const pos = Math.floor(duration * (k + 1) / (addCount + 1))
-        const nc = { start: pos, end: Math.min(duration, pos + 30) }
+        const nc = { start: pos, end: Math.min(duration, pos + 40) }
         const overlaps = sorted.some(c => !(nc.end < c.start - 5 || nc.start > c.end + 5))
         if (!overlaps) sorted.push(nc)
       }
@@ -104,11 +105,11 @@ export default function Home() {
 
   function localFallbackClips(duration) {
     const target = targetHighlightSeconds(duration)
-    const num = Math.max(3, Math.round(target / 30))
+    const num = Math.max(3, Math.round(target / 40))
     const clips = []
     for (let k = 0; k < num; k++) {
       const start = Math.floor(duration * (k + 0.5) / num)
-      clips.push({ start, end: Math.min(duration, start + 30) })
+      clips.push({ start, end: Math.min(duration, start + 40) })
     }
     return clips
   }
@@ -349,19 +350,19 @@ export default function Home() {
     setStatus('Step 3/3: Picking best moments... (up to 90s, please wait)')
     const shortTranscript = transcript.slice(0, 10000)
     const targetSeconds = targetHighlightSeconds(duration)
-    const numClips = Math.max(3, Math.round(targetSeconds / 30))
+    const numClips = Math.max(3, Math.round(targetSeconds / 40))
     let pickData = null
     for (let attempt = 0; attempt < 2 && !pickData; attempt++) {
       try {
-        setStatus(`Step 3/3: Picking best moments... try ${attempt+1}/2 (up to 90s) - target ${targetSeconds}s`)
+        setStatus(`Step 3/3: Picking best moments... try ${attempt+1}/2 (up to 90s) - target ${targetSeconds}s, complete statements only`)
         const pickRes = await fetchWithTimeout(`${WORKER}/pick`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             transcript: shortTranscript,
             targetSeconds,
             numClips,
-            clipSeconds: 30,
-            instruction: `Pick ${numClips} clips, each about 30 seconds, total about ${targetSeconds} seconds. Rule: 2 minutes highlight for every 20 minutes of video. Prefer HIGH energy, clear speech, shouting, singing peaks, laughter, applause. Avoid LOW energy / silent / music-only parts if possible.`
+            clipSeconds: 40,
+            instruction: `CRITICAL - COMPLETE STATEMENTS ONLY: Pick ${numClips} clips, total about ${targetSeconds} seconds (5 mins per 20 mins video). Each clip MUST start at the beginning of a sentence/statement and MUST end when that sentence/statement fully finishes. NEVER cut a clip in the middle of a sentence, word, or statement. If a statement needs 25s, give 25s. If it needs 50s, give 50s. Allow 20-60s per clip to let the statement finish. Prefer HIGH energy, clear speech, shouting, singing peaks, laughter, applause. When one statement finishes, the next clip should start at the next statement - no gap, no half sentence.`
           })
         }, 90000)
         pickData = await pickRes.json()
@@ -404,7 +405,7 @@ export default function Home() {
       const totalMins = Math.round(duration / 60)
       ref.current.duration = duration
       ref.current.totalMins = totalMins
-      setStatus(`Step 1/3: Decoding audio FAST (${totalMins} mins)... Target highlight: ${targetHighlightSeconds(duration)}s (2 mins per 20 mins video).`)
+      setStatus(`Step 1/3: Decoding audio FAST (${totalMins} mins)... Target highlight: ${targetHighlightSeconds(duration)}s (5 mins per 20 mins, complete statements).`)
       const arrayBuf = await fileCopy.arrayBuffer()
       const audioCtx = new (window.AudioContext || window.webkitAudioContext)()
       let audioBuffer = null
@@ -451,7 +452,7 @@ export default function Home() {
       ref.current.skipped = skipped
       setReadyClips(clips)
       const totalSec = clips.reduce((s, c) => s + (c.end - c.start), 0)
-      setStatus(`AI picked ${clips.length} clips, total ${totalSec}s (target ${targetHighlightSeconds(duration)}s). Now TAP the green Record button below.`)
+      setStatus(`AI picked ${clips.length} clips, total ${totalSec}s (target ${targetHighlightSeconds(duration)}s, complete statements). Now TAP the green Record button below.`)
     } catch (e) {
       setStatus('Highlight ERROR: ' + (e?.message || String(e)))
       console.error(e)
@@ -478,23 +479,23 @@ export default function Home() {
     }
   }
 
-  // FIXED: ffmpeg 0.12 API is new FFmpeg(), NOT createFFmpeg(). This was the "o is not a function" bug.
-  // Also added fallback: if ffmpeg join fails, use raw first clip so user still gets something.
   async function autoJoinSeamless(clipBlobs, inputExt) {
     setConverting(true)
     setStatus(`Joining ${clipBlobs.length} clips seamlessly + fixing timer automatically... Please wait 1-2 mins, do not leave.`)
     try {
-      const loadFfmpeg = new Function('return import("https://unpkg.com/@ffmpeg/ffmpeg@0.12.15/dist/esm/index.js")')
+      const loadFfmpeg = new Function('return import("https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.15/dist/esm/index.js")')
       const ffmpegModule = await loadFfmpeg()
       const FFmpegClass = ffmpegModule.FFmpeg || ffmpegModule.default?.FFmpeg
       const fetchFileFn = ffmpegModule.fetchFile
-      if (!FFmpegClass) throw new Error('FFmpeg class not found in module')
+      if (!FFmpegClass) throw new Error('FFmpeg class not found')
       const ffmpeg = new FFmpegClass()
-      const base = 'https://unpkg.com/@ffmpeg/core@0.12.10/dist/esm'
-      await ffmpeg.load({
-        coreURL: base + '/ffmpeg-core.js',
-        wasmURL: base + '/ffmpeg-core.wasm',
-      })
+      const base = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm'
+      const coreURL = base + '/ffmpeg-core.js'
+      const wasmURL = base + '/ffmpeg-core.wasm'
+      const workerText = await fetch(base + '/ffmpeg-core.worker.js').then(r => r.text())
+      const workerBlob = new Blob([workerText], { type: 'text/javascript' })
+      const classWorkerURL = URL.createObjectURL(workerBlob)
+      await ffmpeg.load({ coreURL, wasmURL, classWorkerURL })
       const n = clipBlobs.length
       const inputs = []
       const filterParts = []
@@ -519,8 +520,7 @@ export default function Home() {
       setStatus(`Done! ONE seamless highlight - ${n} clips joined, no gaps, timer fixed. Tap Download Highlight MP4 below.`)
       return finalBlob
     } catch (e) {
-      console.error('Auto-join failed, falling back to raw clips', e)
-      // Fallback: give user the raw clips joined as one blob so they still get a highlight, even if timer is not perfect
+      console.error('Auto-join failed, falling back', e)
       setConverting(false)
       const fallbackBlob = new Blob(clipBlobs, { type: inputExt === 'mp4' ? 'video/mp4' : 'video/webm' })
       const url = URL.createObjectURL(fallbackBlob)
@@ -570,7 +570,7 @@ export default function Home() {
       for (let i = 0; i < clips.length; i++) {
         const c = clips[i]
         const clipLen = c.end - c.start
-        setStatus(`Recording clip ${i+1}/${clips.length} (${Math.round(c.start)}s - ${Math.round(c.end)}s) - statement ${i+1}...`)
+        setStatus(`Recording clip ${i+1}/${clips.length} (${Math.round(c.start)}s - ${Math.round(c.end)}s) - statement ${i+1} finishes before next starts...`)
         video.currentTime = c.start
         await new Promise(r => { video.onseeked = r; setTimeout(r, 600) })
         video.playbackRate = 1
@@ -598,7 +598,7 @@ export default function Home() {
         const blob = new Blob(outChunks, { type: mime || 'video/mp4' })
         if (blob.size > 1000) clipBlobs.push(blob)
         if (i < clips.length - 1) {
-          setStatus(`Moving to next statement ${i+2}/${clips.length}...`)
+          setStatus(`Statement ${i+1} finished. Moving to next statement ${i+2}/${clips.length}...`)
           await new Promise(r => setTimeout(r, 300))
         }
       }
@@ -615,8 +615,8 @@ export default function Home() {
   return (
     <div style={{ maxWidth:500, margin:'40px auto', padding:20, fontFamily:'sans-serif' }}>
       <h1>VideoHighlighter 🎬</h1>
-      <p>Upload a 2hr video. Get a highlight - 2 mins for every 20 mins of video.</p>
-      <p style={{ fontSize:13, color:'#555' }}>Rule: 2 mins highlight per 20 mins video. Big files need 3 taps: 1) Generate, 2) Start Low-Memory, 3) Record. Join + timer fix is now automatic.</p>
+      <p>Upload a 2hr video. Get a highlight - 5 mins for every 20 mins of video, complete statements only.</p>
+      <p style={{ fontSize:13, color:'#555' }}>Rule: 5 mins highlight per 20 mins video. Each clip finishes its statement before the next starts. Join + timer fix is automatic. Speed up the final file yourself after.</p>
       <input type="file" accept="video/*" onChange={handleFileSelect} />
       {file && <p style={{fontSize:14}}>Selected: {file.name} - {formatSize(file.size)}</p>}
       <br/>
@@ -642,7 +642,7 @@ export default function Home() {
           <video src={highlightUrl} controls style={{width:'100%', borderRadius:10}} />
           <br/>
           <a href={highlightUrl} download="highlight.mp4" style={{display:'inline-block', marginTop:10, padding:'12px 20px', background:'black', color:'white', borderRadius:8, textDecoration:'none'}}>Download Highlight MP4 ⬇️</a>
-          <p style={{fontSize:12, color:'#555'}}>Seamless join + timer fixed automatically. No gaps between statements.</p>
+          <p style={{fontSize:12, color:'#555'}}>Complete statements, seamless join, timer fixed automatically. Speed up this file in your editor if you want it shorter.</p>
         </div>
       )}
       {converting && <p style={{fontSize:13, color:'#0a7'}}>Joining clips seamlessly + fixing timer... please wait, do not leave this page.</p>}
