@@ -213,16 +213,10 @@ export default function Home() {
     setReadyClips(null)
     setNeedLowMemoryTap(false)
     setStatus('Locking file in... do not leave this page.')
-    try {
-      const buf = await picked.arrayBuffer()
-      const copy = new Blob([buf], { type: picked.type || 'video/mp4' })
-      ref.current.fileCopy = copy
-      ref.current.fileName = picked.name
-      setStatus('File locked in ✅ Ready. Tap Generate Highlight.')
-    } catch (err) {
-      ref.current.fileCopy = null
-      setStatus('Could not lock file. Pick it again from Gallery (not from Drive / Recent) and tap Generate right away. ' + err.message)
-    }
+    // FIX: Don't copy 206MB file with arrayBuffer() - that alone OOMs the browser. Just keep the File reference.
+    ref.current.fileCopy = picked
+    ref.current.fileName = picked.name
+    setStatus('File locked in ✅ Ready. Tap Generate Highlight.')
   }
 
   function getWorkingFile() { return ref.current.fileCopy || file }
@@ -464,6 +458,13 @@ export default function Home() {
       try { URL.revokeObjectURL(tmpVideo.src) } catch {}
       const totalMins = Math.round(duration / 60)
       ref.current.duration = duration; ref.current.totalMins = totalMins
+      // FIX: Long videos MUST NOT use decodeAudioData - 58 mins = 1.2GB PCM = browser killed. 2hrs = 2.5GB.
+      // Auto-route >15 mins OR >50MB straight to Low-Memory streaming mode. No crash, no OOM.
+      if (duration > 900 || (fileCopy && fileCopy.size > 50 * 1024 * 1024)) {
+        setNeedLowMemoryTap(true)
+        setStatus(`Long video detected (${totalMins} mins, ${formatSize(fileCopy.size)}). Using Low-Memory streaming mode - no full decode, so browser won't close. Tap ORANGE "Start Low-Memory" below.`)
+        return
+      }
       setStatus(`Step 1/3: Decoding audio FAST (${totalMins} mins)... Target: ${targetHighlightSeconds(duration)}s (5 mins per 20 mins, complete statements).`)
       const arrayBuf = await fileCopy.arrayBuffer()
       const audioCtx = new (window.AudioContext || window.webkitAudioContext)()
@@ -556,11 +557,8 @@ export default function Home() {
         vw = video.videoWidth || 720
         vh = video.videoHeight || 1280
       }
-      // FIX: Keep ORIGINAL resolution. Don't upscale small video to 1280 - that makes it blurry AND bigger.
-      // If original is 360x640, keep 360x640. Same sharpness as original, much smaller file.
       let cw = vw
       let ch = vh
-      // Cap at 720p max for very large videos, but NEVER upscale small ones
       if (Math.max(cw, ch) > 1280) {
         const scale = 1280 / Math.max(cw, ch)
         cw = Math.round(cw * scale)
@@ -599,7 +597,6 @@ export default function Home() {
       const videoTracks = canvasStream.getVideoTracks()
       const audioTracks = audioStream ? audioStream.getAudioTracks() : []
       const combined = new MediaStream([...videoTracks, ...audioTracks])
-      // FIX: Use original bitrate, no 500k floor. If original is 150kbps, use 150kbps - not 500kbps.
       const origBitrate = Math.floor((fileCopy.size * 8) / Math.max(1, ref.current.duration || 60))
       const smartBitrate = Math.min(800000, Math.max(150000, origBitrate))
       const recOptions = mime ? { mimeType: mime, videoBitsPerSecond: smartBitrate } : { videoBitsPerSecond: smartBitrate }
