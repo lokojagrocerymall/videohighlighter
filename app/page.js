@@ -603,7 +603,10 @@ export default function Home() {
       const videoTracks = canvasStream.getVideoTracks()
       const audioTracks = audioStream ? audioStream.getAudioTracks() : []
       const combined = new MediaStream([...videoTracks, ...audioTracks])
-      const recOptions = mime ? { mimeType: mime, videoBitsPerSecond: 5000000 } : { videoBitsPerSecond: 5000000 }
+      // FIX: Don't use fixed 5 Mbps (45x original). Use original video's bitrate so highlight is SMALLER than original, not 3x bigger.
+      const origBitrate = Math.floor((fileCopy.size * 8) / Math.max(1, ref.current.duration || 60))
+      const smartBitrate = Math.min(1500000, Math.max(500000, origBitrate * 1.5))
+      const recOptions = mime ? { mimeType: mime, videoBitsPerSecond: smartBitrate } : { videoBitsPerSecond: smartBitrate }
       const rec = new MediaRecorder(combined, recOptions)
       const outChunks = []
       rec.ondataavailable = e => { if (e.data.size) outChunks.push(e.data) }
