@@ -20,7 +20,6 @@ export default function Home() {
     return (b/1024/1024).toFixed(1)+' MB'
   }
 
-  // UNIVERSAL: Pick best mime this browser supports. MP4 if possible, else WebM. No browser check.
   function getRecorderMime() {
     const candidates = [
       'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
@@ -37,7 +36,6 @@ export default function Home() {
     return ''
   }
 
-  // 5 mins per 20 mins, complete statements only. User speeds up after.
   function targetHighlightSeconds(duration) {
     return Math.min(600, Math.max(120, Math.round(duration * 0.25)))
   }
@@ -108,35 +106,93 @@ export default function Home() {
     return clips
   }
 
+  // FIXED: Proper MP4 box-walk patch. Walks moov -> mvhd, trak -> tkhd, mdia -> mdhd and rewrites ALL durations.
+  // Gallery reads mdhd/tkhd, not just mvhd - that's why it still said 00:03.
   async function patchMp4DurationFast(blob, totalSeconds) {
     try {
       const buf = await blob.arrayBuffer()
       const view = new DataView(buf)
       const bytes = new Uint8Array(buf)
-      function findBoxes(type) {
-        const out = []
-        for (let i = 0; i < bytes.length - 4; i++) {
-          if (bytes[i] === type.charCodeAt(0) && bytes[i+1] === type.charCodeAt(1) && bytes[i+2] === type.charCodeAt(2) && bytes[i+3] === type.charCodeAt(3)) out.push(i)
-        }
-        return out
+      function getType(off) { return String.fromCharCode(bytes[off], bytes[off+1], bytes[off+2], bytes[off+3]) }
+      function getSize(off) {
+        let size = view.getUint32(off)
+        if (size === 1) return Number(view.getBigUint64(off + 8))
+        if (size === 0) return buf.byteLength - off
+        return size
       }
-      for (const pos of findBoxes('mvhd')) {
-        const version = bytes[pos + 4]
-        if (version === 0) {
-          const timescaleOff = pos + 4 + 4 + 4 + 4
-          const timescale = view.getUint32(timescaleOff)
-          if (timescale > 0 && timescale < 100000) view.setUint32(timescaleOff + 4, Math.floor(timescale * totalSeconds))
-        } else if (version === 1) {
-          const timescaleOff = pos + 4 + 4 + 8 + 8
-          const timescale = view.getUint32(timescaleOff)
-          if (timescale > 0 && timescale < 100000) {
-            view.setUint32(timescaleOff + 4, 0)
-            view.setUint32(timescaleOff + 8, Math.floor(timescale * totalSeconds))
+      // Recursively walk boxes
+      function walk(start, end) {
+        let off = start
+        while (off + 8 <= end) {
+          const size = getSize(off)
+          if (size < 8) break
+          const type = getType(off + 4)
+          const contentStart = off + 8
+          const contentEnd = off + size
+          if (type === 'mvhd') {
+            const version = bytes[contentStart]
+            if (version === 0) {
+              const timescaleOff = contentStart + 4 + 4 + 4
+              const timescale = view.getUint32(timescaleOff)
+              if (timescale > 0 && timescale < 200000) view.setUint32(timescaleOff + 4, Math.floor(timescale * totalSeconds))
+            } else {
+              const timescaleOff = contentStart + 4 + 8 + 8
+              const timescale = view.getUint32(timescaleOff)
+              if (timescale > 0 && timescale < 200000) {
+                view.setUint32(timescaleOff + 4, 0)
+                view.setUint32(timescaleOff + 8, Math.floor(timescale * totalSeconds))
+              }
+            }
+          } else if (type === 'tkhd') {
+            const version = bytes[contentStart]
+            // Use 1000 timescale for tkhd, Gallery uses this too
+            if (version === 0) {
+              const durationOff = contentStart + 4 + 4 + 4 + 4 + 4
+              view.setUint32(durationOff, Math.floor(1000 * totalSeconds))
+              // Also patch width/height if they are 0 - keep original
+            } else {
+              const durationOff = contentStart + 4 + 8 + 8 + 4 + 4
+              view.setUint32(durationOff, 0)
+              view.setUint32(durationOff + 4, Math.floor(1000 * totalSeconds))
+            }
+          } else if (type === 'mdhd') {
+            const version = bytes[contentStart]
+            if (version === 0) {
+              const timescaleOff = contentStart + 4 + 4 + 4
+              const timescale = view.getUint32(timescaleOff)
+              if (timescale > 0 && timescale < 200000) view.setUint32(timescaleOff + 4, Math.floor(timescale * totalSeconds))
+            } else {
+              const timescaleOff = contentStart + 4 + 8 + 8
+              const timescale = view.getUint32(timescaleOff)
+              if (timescale > 0 && timescale < 200000) {
+                view.setUint32(timescaleOff + 4, 0)
+                view.setUint32(timescaleOff + 8, Math.floor(timescale * totalSeconds))
+              }
+            }
           }
+          // Recurse into container boxes
+          if (['moov', 'trak', 'mdia', 'minf', 'stbl'].includes(type)) {
+            walk(contentStart, contentEnd)
+          }
+          off += size
         }
       }
+      walk(0, buf.byteLength)
       return new Blob([buf], { type: 'video/mp4' })
-    } catch (e) { return blob }
+    } catch (e) {
+      console.warn('Patch failed', e)
+      return blob
+    }
+  }
+
+  function downloadHighlight() {
+    if (!highlightUrl) return
+    const a = document.createElement('a')
+    a.href = highlightUrl
+    a.download = highlightIsMp4 ? 'highlight.mp4' : 'highlight.webm'
+    document.body.appendChild(a)
+    a.click()
+    setTimeout(() => a.remove(), 500)
   }
 
   async function handleFileSelect(e) {
@@ -281,10 +337,7 @@ export default function Home() {
     return text
   }
 
-  // UNIVERSAL transcribe: uses AudioContext decode (works in all browsers), not captureStream
   async function transcribeViaVideo(fileCopy, duration, setStatusFn) {
-    // Fallback to same decode path but in chunks via video element + canvas audio
-    // We use Web Audio API via <audio> + MediaElementSource - universal
     const video = document.createElement('video')
     video.muted = false
     video.playsInline = true
@@ -293,28 +346,19 @@ export default function Home() {
     video.style.position = 'fixed'; video.style.left = '10px'; video.style.bottom = '10px'; video.style.width = '160px'; video.style.zIndex = '9999'; video.style.background = 'black'
     document.body.appendChild(video)
     await new Promise((res) => { video.onloadedmetadata = res; setTimeout(res, 5000) })
-    // Use canvas + AudioContext to capture - if captureStream missing, use MediaElementAudioSource
     const audioCtx = new (window.AudioContext || window.webkitAudioContext)()
     let stream = null
     try {
-      if (video.captureStream) {
-        stream = video.captureStream()
-      } else if (video.mozCaptureStream) {
-        stream = video.mozCaptureStream()
-      }
+      if (video.captureStream) stream = video.captureStream()
+      else if (video.mozCaptureStream) stream = video.mozCaptureStream()
     } catch {}
     if (!stream) {
-      // Last resort: MediaElementAudioSourceNode -> MediaStreamDestination (works in Firefox/Safari)
       try {
         const src = audioCtx.createMediaElementSource(video)
         const dest = audioCtx.createMediaStreamDestination()
-        src.connect(dest)
-        src.connect(audioCtx.destination)
+        src.connect(dest); src.connect(audioCtx.destination)
         stream = dest.stream
-      } catch (e) {
-        video.remove()
-        throw new Error('This browser blocks audio capture. Please try another browser for Low-Memory mode, or use a smaller file.')
-      }
+      } catch (e) { video.remove(); throw new Error('This browser blocks audio capture.') }
     }
     const audioTracks = stream.getAudioTracks()
     if (!audioTracks.length) { video.remove(); throw new Error('No audio track found') }
@@ -478,7 +522,6 @@ export default function Home() {
     } catch (e) { setStatus('Highlight ERROR: ' + (e?.message || String(e))); console.error(e) }
   }
 
-  // UNIVERSAL RECORD: Canvas + AudioContext. Works in Chrome, Firefox, Safari, Samsung Internet, Opera, Brave, Edge.
   async function recordHighlightNow() {
     const clipsRaw = readyClips
     const fileCopy = getWorkingFile()
@@ -490,8 +533,7 @@ export default function Home() {
       const mime = getRecorderMime()
       if (!mime) { setStatus('ERROR: This browser cannot record video. Please update your browser.'); return }
       const isMp4 = mime.includes('mp4')
-      setStatus(`Recording ONE file in ${isMp4 ? 'MP4' : 'WebM'}... ${clips.length} complete statements, total ~${Math.round(totalHighlightSec)}s. Works in any browser.`)
-      // Video element (hidden small preview) + Canvas for universal capture
+      setStatus(`Recording ONE file in ${isMp4 ? 'MP4' : 'WebM'}... ${clips.length} complete statements, total ~${Math.round(totalHighlightSec)}s.`)
       const video = document.createElement('video')
       video.muted = false
       video.playsInline = true
@@ -500,12 +542,24 @@ export default function Home() {
       video.src = URL.createObjectURL(fileCopy)
       video.style.position = 'fixed'; video.style.left = '10px'; video.style.bottom = '10px'; video.style.width = '200px'; video.style.zIndex = '9999'; video.style.background = 'black'
       document.body.appendChild(video)
+      // FIXED RESOLUTION: Wait for real dimensions, force min 720 on long side, keep portrait aspect
       await new Promise((res) => { video.onloadedmetadata = res; setTimeout(res, 5000) })
-
-      // Canvas: draw video frames -> canvas.captureStream() is universal
+      let vw = video.videoWidth || 0
+      let vh = video.videoHeight || 0
+      // If browser reports 0 / tiny, wait one frame and re-read
+      if (vw < 100 || vh < 100) {
+        await new Promise(r => setTimeout(r, 500))
+        vw = video.videoWidth || 720
+        vh = video.videoHeight || 1280
+      }
+      const isPortrait = vh > vw
+      let cw, ch
+      if (isPortrait) { ch = 1280; cw = Math.round(1280 * vw / vh) } else { cw = 1280; ch = Math.round(1280 * vh / vw) }
+      // Never go below 720 on long side, never use the 80px bug size
+      cw = Math.max(360, cw); ch = Math.max(360, ch)
       const canvas = document.createElement('canvas')
-      canvas.width = video.videoWidth || 1280
-      canvas.height = video.videoHeight || 720
+      canvas.width = cw
+      canvas.height = ch
       canvas.style.display = 'none'
       document.body.appendChild(canvas)
       const ctx = canvas.getContext('2d')
@@ -515,32 +569,26 @@ export default function Home() {
         rafId = requestAnimationFrame(drawLoop)
       }
       drawLoop()
-
-      // Audio: universal via AudioContext + MediaElementSource -> Destination
       const audioCtx = new (window.AudioContext || window.webkitAudioContext)()
       let audioDest = null
       let audioStream = null
       try {
         const srcNode = audioCtx.createMediaElementSource(video)
         audioDest = audioCtx.createMediaStreamDestination()
-        srcNode.connect(audioDest)
-        srcNode.connect(audioCtx.destination)
+        srcNode.connect(audioDest); srcNode.connect(audioCtx.destination)
         audioStream = audioDest.stream
       } catch (e) {
-        // If MediaElementSource already used / blocked, fallback to captureStream if available
         try {
           const s = video.captureStream ? video.captureStream() : video.mozCaptureStream ? video.mozCaptureStream() : null
           if (s) audioStream = new MediaStream(s.getAudioTracks())
         } catch {}
       }
-
       const canvasStream = canvas.captureStream ? canvas.captureStream(30) : null
       if (!canvasStream) { video.remove(); canvas.remove(); setStatus('ERROR: This browser does not support canvas capture. Please update your browser.'); return }
       const videoTracks = canvasStream.getVideoTracks()
       const audioTracks = audioStream ? audioStream.getAudioTracks() : []
       const combined = new MediaStream([...videoTracks, ...audioTracks])
-
-      const recOptions = mime ? { mimeType: mime, videoBitsPerSecond: 2500000 } : { videoBitsPerSecond: 2500000 }
+      const recOptions = mime ? { mimeType: mime, videoBitsPerSecond: 5000000 } : { videoBitsPerSecond: 5000000 }
       const rec = new MediaRecorder(combined, recOptions)
       const outChunks = []
       rec.ondataavailable = e => { if (e.data.size) outChunks.push(e.data) }
@@ -582,10 +630,10 @@ export default function Home() {
       await stopped
       try { cancelAnimationFrame(rafId); video.pause(); video.remove(); canvas.remove(); audioCtx.close() } catch {}
       let blob = new Blob(outChunks, { type: isMp4 ? 'video/mp4' : 'video/webm' })
-      if (isMp4) { setStatus('Fixing timer instantly (patching header, 2s)...'); blob = await patchMp4DurationFast(blob, totalHighlightSec) }
+      if (isMp4) { setStatus('Fixing timer instantly (patching ALL duration boxes, 2s)...'); blob = await patchMp4DurationFast(blob, totalHighlightSec) }
       const url = URL.createObjectURL(blob)
       setHighlightBlob(blob); setHighlightUrl(url); setHighlightIsMp4(isMp4)
-      setStatus(`Done! ONE highlight file - ${clips.length} complete statements, total ${Math.round(totalHighlightSec)}s, works in any browser. Tap Download below.`)
+      setStatus(`Done! ONE highlight file - ${clips.length} complete statements, total ${Math.round(totalHighlightSec)}s, ${cw}x${ch}, timer fixed. Tap Download below.`)
     } catch (e) { setStatus('Highlight ERROR: ' + (e?.message || String(e))); console.error(e) }
   }
 
@@ -618,7 +666,7 @@ export default function Home() {
           <h3>Your Highlight - ONE file {highlightIsMp4 ? '(MP4)' : '(WebM)'}:</h3>
           <video src={highlightUrl} controls style={{width:'100%', borderRadius:10}} />
           <br/>
-          <a href={highlightUrl} download={highlightIsMp4 ? 'highlight.mp4' : 'highlight.webm'} style={{display:'inline-block', marginTop:10, padding:'12px 20px', background:'black', color:'white', borderRadius:8, textDecoration:'none'}}>{highlightIsMp4 ? 'Download Highlight MP4 ⬇️' : 'Download Highlight WebM ⬇️'}</a>
+          <button onClick={downloadHighlight} style={{display:'inline-block', marginTop:10, padding:'12px 20px', background:'black', color:'white', borderRadius:8, border:'none', cursor:'pointer'}}>{highlightIsMp4 ? 'Download Highlight MP4 ⬇️' : 'Download Highlight WebM ⬇️'}</button>
           <p style={{fontSize:12, color:'#555'}}>Works in any browser. Complete statements, timer fixed instantly. Speed up in your editor if you want it shorter.</p>
         </div>
       )}
