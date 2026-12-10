@@ -187,12 +187,26 @@ export default function Home() {
 
   function downloadHighlight() {
     if (!highlightUrl) return
-    const a = document.createElement('a')
-    a.href = highlightUrl
-    a.download = highlightIsMp4 ? 'highlight.mp4' : 'highlight.webm'
-    document.body.appendChild(a)
-    a.click()
-    setTimeout(() => a.remove(), 500)
+    setStatus('Freeing memory for download... please wait 2s, then download will start. Do not tap again.')
+    // FIX: Browser crash on Download = OOM. Pause preview, free original 133MB fileCopy + transcript + clips BEFORE download so browser has RAM to copy the blob.
+    try {
+      const videos = document.querySelectorAll('video')
+      videos.forEach(v => { try { v.pause(); v.removeAttribute('src'); v.load() } catch {} })
+    } catch {}
+    ref.current.fileCopy = null
+    setFile(null)
+    setTranscriptPreview('')
+    setReadyClips(null)
+    // Let GC run, then trigger download with only the highlight blob left in memory
+    setTimeout(() => {
+      const a = document.createElement('a')
+      a.href = highlightUrl
+      a.download = highlightIsMp4 ? 'highlight.mp4' : 'highlight.webm'
+      document.body.appendChild(a)
+      a.click()
+      setTimeout(() => { try { a.remove() } catch {} }, 500)
+      setStatus('Download started. If browser asks, tap Keep / Download anyway.')
+    }, 1500)
   }
 
   async function handleFileSelect(e) {
@@ -631,6 +645,8 @@ export default function Home() {
       await stopped
       try { cancelAnimationFrame(rafId); video.pause(); video.remove(); canvas.remove(); audioCtx.close() } catch {}
       let blob = new Blob(outChunks, { type: isMp4 ? 'video/mp4' : 'video/webm' })
+      // FIX: Free outChunks immediately after Blob creation - otherwise we hold 2 copies (chunks + blob) = OOM on Download
+      outChunks.length = 0
       if (isMp4) { setStatus('Fixing timer instantly (patching ALL duration boxes, 2s)...'); blob = await patchMp4DurationFast(blob, totalHighlightSec) }
       const url = URL.createObjectURL(blob)
       setHighlightBlob(blob); setHighlightUrl(url); setHighlightIsMp4(isMp4)
