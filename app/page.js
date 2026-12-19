@@ -336,59 +336,40 @@ export default function Home() {
     return text
   }
 
+  // FIXED LOW-MEMORY: No createMediaElementSource (that was causing "element has no..." error).
+  // Play first, THEN captureStream() - audio track only appears after play starts.
+  // Processes in 5-min parts, so 58 mins / 2 hours never holds more than 5 mins in RAM.
   async function transcribeViaVideo(fileCopy, duration, setStatusFn) {
     const video = document.createElement('video')
     video.muted = false
     video.playsInline = true
     video.preload = 'auto'
+    video.controls = true
     video.src = URL.createObjectURL(fileCopy)
     video.style.position = 'fixed'; video.style.left = '10px'; video.style.bottom = '10px'; video.style.width = '160px'; video.style.zIndex = '9999'; video.style.background = 'black'
     document.body.appendChild(video)
-    await new Promise((res) => { video.onloadedmetadata = res; setTimeout(res, 5000) })
-    const audioCtx = new (window.AudioContext || window.webkitAudioContext)()
-    // FIX: Don't trust captureStream() before play - in many browsers it returns video-only, no audio track yet.
-    // Use MediaElementSource -> Destination as PRIMARY (universal), fallback to captureStream if that fails.
-    let stream = null
-    let audioTracks = []
-    try {
-      const src = audioCtx.createMediaElementSource(video)
-      const dest = audioCtx.createMediaStreamDestination()
-      src.connect(dest)
-      src.connect(audioCtx.destination)
-      stream = dest.stream
-      audioTracks = stream.getAudioTracks()
-    } catch (e1) {
-      try {
-        if (video.captureStream) stream = video.captureStream()
-        else if (video.mozCaptureStream) stream = video.mozCaptureStream()
-        audioTracks = stream ? stream.getAudioTracks() : []
-      } catch {}
-    }
-    // If primary gave no audio (e.g. source already used), try captureStream as second chance
-    if (!audioTracks.length) {
-      try {
-        await audioCtx.resume()
-        const s2 = video.captureStream ? video.captureStream() : video.mozCaptureStream ? video.mozCaptureStream() : null
-        if (s2 && s2.getAudioTracks().length) { stream = s2; audioTracks = s2.getAudioTracks() }
-      } catch {}
-    }
-    if (!audioTracks.length) { video.remove(); throw new Error('No audio track found - try tapping Play on the small video first, then tap Low-Memory again.') }
-    const audioOnly = new MediaStream(audioTracks)
+    await new Promise((res) => { video.onloadedmetadata = res; setTimeout(res, 8000) })
     const results = []
     let skipped = 0
-    const SEG = 300
+    const SEG = 300 // 5 mins per part - never more than this in memory
     const totalSegs = Math.ceil(duration / SEG)
     for (let s = 0; s < totalSegs; s++) {
       const segStart = s * SEG
       const segEnd = Math.min(segStart + SEG, duration)
-      setStatusFn(`Low-memory: Playing ${s+1}/${totalSegs} (${Math.round(segStart/60)}min) at 2x, then PAUSE ~1 min to transcribe. Pause is normal, do not tap.`)
+      setStatusFn(`Auto-split: Part ${s+1}/${totalSegs} (${Math.round(segStart/60)}min - ${Math.round(segEnd/60)}min). Playing at 2x, then pause to transcribe. Do not tap.`)
       video.currentTime = segStart
       await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
       video.playbackRate = 2
-      try { await audioCtx.resume(); await video.play() } catch { video.muted = true; await video.play(); setTimeout(() => { video.muted = false }, 500) }
-      const t0 = video.currentTime
+      try { await video.play() } catch { video.muted = true; await video.play(); setTimeout(() => { video.muted = false }, 500) }
       await new Promise(r => setTimeout(r, 1000))
-      if (video.paused || video.currentTime === t0) { try { video.remove() } catch {}; throw new Error('Video is blocked. Tap the small video to PLAY it, then tap Low-Memory again.') }
+      // Capture AFTER play - this is the fix. Before play, captureStream() returns video-only.
+      let stream = null
+      try { stream = video.captureStream ? video.captureStream() : video.mozCaptureStream ? video.mozCaptureStream() : null } catch {}
+      if (!stream || !stream.getAudioTracks().length) {
+        try { video.remove() } catch {}
+        throw new Error('No audio track found - tap the small video to PLAY it, then tap Low-Memory again.')
+      }
+      const audioOnly = new MediaStream(stream.getAudioTracks())
       const rec = new MediaRecorder(audioOnly, { mimeType: 'audio/webm' })
       const chunks = []
       rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data) }
@@ -397,14 +378,14 @@ export default function Home() {
       const playTimeMs = ((segEnd - segStart) / 2) * 1000
       await new Promise(r => setTimeout(r, playTimeMs + 500))
       try { video.pause() } catch {}
-      rec.stop()
+      try { rec.stop() } catch {}
       await stopped
       const blob = new Blob(chunks, { type: 'audio/webm' })
       let text = ''
       let ok = false
       for (let attempt = 0; attempt < 2 && !ok; attempt++) {
         try {
-          setStatusFn(`Transcribing ${s+1}/${totalSegs} (${Math.round(segStart/60)}min)... Video paused on purpose, please wait ~1 min.`)
+          setStatusFn(`Transcribing Part ${s+1}/${totalSegs}... Video paused, please wait ~1 min.`)
           const res = await fetchWithTimeout(`${WORKER}/transcribe`, { method: 'POST', body: blob }, 90000)
           const tData = await res.json()
           if (tData.error) throw new Error('Whisper: ' + tData.error)
@@ -420,7 +401,7 @@ export default function Home() {
       results.push(`\n[${segStart}s-${segEnd}s] ${text}`)
       setTranscriptPreview(results.join('').slice(-400))
     }
-    try { video.remove(); audioCtx.close() } catch {}
+    try { video.remove() } catch {}
     return { transcript: results.join(''), skipped }
   }
 
@@ -465,13 +446,19 @@ export default function Home() {
       const tmpVideo = document.createElement('video')
       tmpVideo.preload = 'metadata'
       tmpVideo.src = URL.createObjectURL(fileCopy)
-      const duration = await new Promise((res) => { tmpVideo.onloadedmetadata = () => res(tmpVideo.duration || 60); setTimeout(() => res(tmpVideo.duration || 60), 5000) })
+      // FIX: Wait longer for metadata on big files (8s, not 5s) - 5s timeout was returning 60s / 1 min for 18-min videos.
+      const duration = await new Promise((res) => {
+        let done = false
+        tmpVideo.onloadedmetadata = () => { if (!done) { done = true; res(tmpVideo.duration || 60) } }
+        setTimeout(() => { if (!done) { done = true; res(tmpVideo.duration || 60) } }, 8000)
+      })
       try { URL.revokeObjectURL(tmpVideo.src) } catch {}
       const totalMins = Math.round(duration / 60)
       ref.current.duration = duration; ref.current.totalMins = totalMins
+      // Auto-split: >15 mins OR >50MB -> Low-Memory, never decodeAudioData (that was 1.2GB for 58 mins = crash)
       if (duration > 900 || (fileCopy && fileCopy.size > 50 * 1024 * 1024)) {
         setNeedLowMemoryTap(true)
-        setStatus(`Long video detected (${totalMins} mins, ${formatSize(fileCopy.size)}). Using Low-Memory streaming mode - no full decode, so browser won't close. Tap ORANGE "Start Low-Memory" below.`)
+        setStatus(`Long video detected (${totalMins} mins, ${formatSize(fileCopy.size)}). Auto-split into 5-min parts - no full decode, browser won't close. Tap ORANGE "Start Low-Memory" below.`)
         return
       }
       setStatus(`Step 1/3: Decoding audio FAST (${totalMins} mins)... Target: ${targetHighlightSeconds(duration)}s (5 mins per 20 mins, complete statements).`)
