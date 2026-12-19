@@ -219,8 +219,7 @@ export default function Home() {
   }
 
   function getWorkingFile() { return ref.current.fileCopy || file }
-
-  async function handleUpload() {
+    async function handleUpload() {
     const workingFile = getWorkingFile()
     if (!workingFile) return alert('Choose a video first')
     try {
@@ -336,9 +335,6 @@ export default function Home() {
     return text
   }
 
-  // FIXED LOW-MEMORY: No createMediaElementSource (that was causing "element has no..." error).
-  // Play first, THEN captureStream() - audio track only appears after play starts.
-  // Processes in 5-min parts, so 58 mins / 2 hours never holds more than 5 mins in RAM.
   async function transcribeViaVideo(fileCopy, duration, setStatusFn) {
     const video = document.createElement('video')
     video.muted = false
@@ -351,7 +347,7 @@ export default function Home() {
     await new Promise((res) => { video.onloadedmetadata = res; setTimeout(res, 8000) })
     const results = []
     let skipped = 0
-    const SEG = 300 // 5 mins per part - never more than this in memory
+    const SEG = 300
     const totalSegs = Math.ceil(duration / SEG)
     for (let s = 0; s < totalSegs; s++) {
       const segStart = s * SEG
@@ -362,7 +358,6 @@ export default function Home() {
       video.playbackRate = 2
       try { await video.play() } catch { video.muted = true; await video.play(); setTimeout(() => { video.muted = false }, 500) }
       await new Promise(r => setTimeout(r, 1000))
-      // Capture AFTER play - this is the fix. Before play, captureStream() returns video-only.
       let stream = null
       try { stream = video.captureStream ? video.captureStream() : video.mozCaptureStream ? video.mozCaptureStream() : null } catch {}
       if (!stream || !stream.getAudioTracks().length) {
@@ -446,7 +441,6 @@ export default function Home() {
       const tmpVideo = document.createElement('video')
       tmpVideo.preload = 'metadata'
       tmpVideo.src = URL.createObjectURL(fileCopy)
-      // FIX: Wait longer for metadata on big files (8s, not 5s) - 5s timeout was returning 60s / 1 min for 18-min videos.
       const duration = await new Promise((res) => {
         let done = false
         tmpVideo.onloadedmetadata = () => { if (!done) { done = true; res(tmpVideo.duration || 60) } }
@@ -455,7 +449,6 @@ export default function Home() {
       try { URL.revokeObjectURL(tmpVideo.src) } catch {}
       const totalMins = Math.round(duration / 60)
       ref.current.duration = duration; ref.current.totalMins = totalMins
-      // Auto-split: >15 mins OR >50MB -> Low-Memory, never decodeAudioData (that was 1.2GB for 58 mins = crash)
       if (duration > 900 || (fileCopy && fileCopy.size > 50 * 1024 * 1024)) {
         setNeedLowMemoryTap(true)
         setStatus(`Long video detected (${totalMins} mins, ${formatSize(fileCopy.size)}). Auto-split into 5-min parts - no full decode, browser won't close. Tap ORANGE "Start Low-Memory" below.`)
@@ -524,8 +517,7 @@ export default function Home() {
       setStatus(`AI picked ${clips.length} clips, total ${totalSec}s (target ${targetHighlightSeconds(duration)}s, low-memory mode). Now TAP green Record below.`)
     } catch (e) { setStatus('Highlight ERROR: ' + (e?.message || String(e))); console.error(e) }
   }
-
-  async function recordHighlightNow() {
+    async function recordHighlightNow() {
     const clipsRaw = readyClips
     const fileCopy = getWorkingFile()
     if (!clipsRaw || !fileCopy) return alert('Tap Generate Highlight first')
@@ -542,14 +534,13 @@ export default function Home() {
       video.playsInline = true
       video.preload = 'auto'
       video.controls = true
-      // FIX for "element has no supported sources": use a fresh Blob with explicit type, keep the object URL alive until recording ends, and never revoke it early. The old code reused the File object after decodeAudioData / revokeObjectURL had invalidated it on some Android browsers.
+      // FIX ONLY: "element has no supported sources" - fresh Blob + keep URL alive, NO createMediaElementSource, use captureStream() AFTER play
       const freshBlob = new Blob([fileCopy], { type: fileCopy.type || 'video/mp4' })
       const blobUrl = URL.createObjectURL(freshBlob)
       video.src = blobUrl
       video.style.position = 'fixed'; video.style.left = '10px'; video.style.bottom = '10px'; video.style.width = '200px'; video.style.zIndex = '9999'; video.style.background = 'black'
       document.body.appendChild(video)
       let loadFailed = false
-      video.onerror = () => { loadFailed = true }
       await new Promise((res) => {
         let done = false
         const finish = () => { if (!done) { done = true; res() } }
@@ -559,11 +550,9 @@ export default function Home() {
         setTimeout(finish, 8000)
       })
       if (loadFailed || !video.videoWidth) {
-        // One retry with a second fresh URL - some Android browsers fail the first object URL after a previous revoke
         try { URL.revokeObjectURL(blobUrl) } catch {}
         const retryBlob = new Blob([fileCopy], { type: fileCopy.type || 'video/mp4' })
-        const retryUrl = URL.createObjectURL(retryBlob)
-        video.src = retryUrl
+        video.src = URL.createObjectURL(retryBlob)
         video.load()
         await new Promise((res) => {
           let done = false
@@ -607,7 +596,6 @@ export default function Home() {
         rafId = requestAnimationFrame(drawLoop)
       }
       drawLoop()
-      // FIX: Do NOT use createMediaElementSource here - on Android it locks the element and throws "element has no supported sources" on the 2nd use. Use captureStream AFTER play starts, same as the working low-memory path.
       const canvasStream = canvas.captureStream ? canvas.captureStream(30) : null
       if (!canvasStream) { video.remove(); canvas.remove(); setStatus('ERROR: This browser does not support canvas capture. Please update your browser.'); return }
       const videoTracks = canvasStream.getVideoTracks()
@@ -621,7 +609,6 @@ export default function Home() {
       await new Promise(r => setTimeout(r, 1000))
       if (video.paused || video.currentTime === t0) { try { cancelAnimationFrame(rafId); video.remove(); canvas.remove() } catch {}; setStatus('Video is still blocked. Tap small video at bottom-left to PLAY it, then tap Record again.'); return }
       await new Promise(r => setTimeout(r, 300))
-      // Capture audio AFTER play - audio track only exists after video is moving
       let audioStream = null
       try {
         const s = video.captureStream ? video.captureStream() : video.mozCaptureStream ? video.mozCaptureStream() : null
