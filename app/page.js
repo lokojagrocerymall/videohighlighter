@@ -186,8 +186,7 @@ export default function Home() {
       const videos = document.querySelectorAll('video')
       videos.forEach(v => { try { v.pause(); v.removeAttribute('src'); v.load() } catch {} })
     } catch {}
-    ref.current.fileCopy = null
-    setFile(null)
+    // Do NOT clear fileCopy here - keep in-memory copy so user can re-record if needed
     setTranscriptPreview('')
     setReadyClips(null)
     setTimeout(() => {
@@ -201,6 +200,7 @@ export default function Home() {
     }, 1500)
   }
 
+  // FIX ONCE-AND-FOR-ALL: copy bytes IMMEDIATELY on pick. Android revokes File permission after minutes.
   async function handleFileSelect(e) {
     const picked = e.target.files[0]
     if (!picked) return
@@ -212,10 +212,22 @@ export default function Home() {
     setHighlightIsMp4(false)
     setReadyClips(null)
     setNeedLowMemoryTap(false)
-    setStatus('Locking file in... do not leave this page.')
-    ref.current.fileCopy = picked
-    ref.current.fileName = picked.name
-    setStatus('File locked in ✅ Ready. Tap Generate Highlight.')
+    setStatus('Locking file in... copying to memory so Android cannot revoke it. Do not leave this page.')
+    try {
+      const buf = await picked.arrayBuffer()
+      // In-memory Blob - NOT tied to file system, survives for hours
+      const memBlob = new Blob([buf], { type: picked.type || 'video/mp4' })
+      ref.current.fileCopy = memBlob
+      ref.current.fileName = picked.name
+      // Keep a second copy as File for upload (also in-memory)
+      ref.current.fileCopyFile = new File([buf], picked.name, { type: picked.type || 'video/mp4' })
+      setStatus('File locked in ✅ (in-memory copy). Ready. Tap Generate Highlight.')
+    } catch (err) {
+      // Fallback if copy fails - use original
+      ref.current.fileCopy = picked
+      ref.current.fileName = picked.name
+      setStatus('File locked in ✅ Ready. Tap Generate Highlight.')
+    }
   }
 
   function getWorkingFile() { return ref.current.fileCopy || file }
@@ -517,8 +529,7 @@ export default function Home() {
       setStatus(`AI picked ${clips.length} clips, total ${totalSec}s (target ${targetHighlightSeconds(duration)}s, low-memory mode). Now TAP green Record below.`)
     } catch (e) { setStatus('Highlight ERROR: ' + (e?.message || String(e))); console.error(e) }
   }
-    // --- UNIVERSAL RECORD: no ffmpeg, no big download, works on mobile data ---
-  async function loadMp4Box() {
+    async function loadMp4Box() {
     if (window.MP4Box) return window.MP4Box
     await new Promise((res, rej) => {
       const s = document.createElement('script')
@@ -530,7 +541,6 @@ export default function Home() {
   }
 
   async function recordWithVideoElement(clips, fileCopy, totalHighlightSec, onStatus) {
-    // Returns {blob, isMp4} or throws 'NO_SUPPORTED_SOURCES'
     const mime = getRecorderMime()
     if (!mime) throw new Error('NO_RECORDER')
     const isMp4 = mime.includes('mp4')
@@ -615,14 +625,12 @@ export default function Home() {
   }
 
   async function recordWithWebCodecs(clips, fileCopy, totalHighlightSec, onStatus) {
-    // HEVC path: hardware decoder via WebCodecs, tiny mp4box demuxer only. No ffmpeg.
     if (!('VideoDecoder' in window)) throw new Error('NO_WEBCODECS')
     onStatus('Your file is HEVC — using phone hardware decoder (small load, works on mobile data)...')
     const MP4Box = await loadMp4Box()
     const arrayBuf = await fileCopy.arrayBuffer()
     const audioCtx = new (window.AudioContext || window.webkitAudioContext)()
     const audioBuffer = await audioCtx.decodeAudioData(arrayBuf.slice(0))
-    // Demux video track
     const mp4boxfile = MP4Box.createFile()
     const samples = []
     let videoTrack = null, videoDesc = null, timescale = 0
@@ -632,16 +640,9 @@ export default function Home() {
         timescale = info.timescale
         if (videoTrack) {
           const trak = mp4boxfile.getTrackById(videoTrack.id)
-          // Build decoder config from avcC / hvcC
           const entry = trak.mdia.minf.stbl.stsd.entries[0]
           const box = entry.avcC || entry.hvcC || entry.vpcC || entry.av1C
-          let desc = null
-          if (box) {
-            const stream = new DataView(new ArrayBuffer(0))
-            // MP4Box gives raw box data via entry
-            try { desc = box.data ? new Uint8Array(box.data) : null } catch {}
-          }
-          videoDesc = desc
+          if (box && box.data) { try { videoDesc = new Uint8Array(box.data) } catch {} }
         }
         res()
       }
@@ -653,27 +654,18 @@ export default function Home() {
     if (!videoTrack) throw new Error('NO_VIDEO_TRACK')
     mp4boxfile.setExtractionOptions(videoTrack.id, null, { nbSamples: 100000 })
     mp4boxfile.start()
-    // Wait a bit for samples
     await new Promise(r => setTimeout(r, 800))
     try { mp4boxfile.stop() } catch {}
     samples.sort((a, b) => a.cts - b.cts)
     const codec = videoTrack.codec || 'avc1.640028'
-    // Map HEVC codec string for WebCodecs: hvc1 -> hev1 style, WebCodecs wants 'hvc1.1.6.L120.90' etc - use track codec as-is, fallback to hev1
-    let codecString = codec
-    if (codec.startsWith('hvc1') || codec.startsWith('hev1')) {
-      // Try to get full codec from track
-      codecString = codec
-    }
-    const config = { codec: codecString, codedWidth: videoTrack.video.width, codedHeight: videoTrack.video.height, description: videoDesc || undefined }
+    const config = { codec, codedWidth: videoTrack.video.width, codedHeight: videoTrack.video.height, description: videoDesc || undefined }
     const support = await VideoDecoder.isConfigSupported(config).catch(() => ({ supported: false }))
     if (!support.supported) {
-      // Try generic HEVC
       const alt = { codec: 'hev1.1.6.L120.90', codedWidth: videoTrack.video.width, codedHeight: videoTrack.video.height, description: videoDesc || undefined }
       const altSupport = await VideoDecoder.isConfigSupported(alt).catch(() => ({ supported: false }))
       if (!altSupport.supported) throw new Error('HEVC_NOT_SUPPORTED_BY_HARDWARE')
       config.codec = alt.codec
     }
-    // Canvas setup 720p max
     let vw = videoTrack.video.width || 720, vh = videoTrack.video.height || 1280
     let cw = vw, ch = vh
     if (Math.max(cw, ch) > 720) { const scale = 720 / Math.max(cw, ch); cw = Math.round(cw * scale); ch = Math.round(ch * scale) }
@@ -683,7 +675,6 @@ export default function Home() {
     const canvasStream = canvas.captureStream(30)
     const mime = getRecorderMime()
     const isMp4 = mime.includes('mp4')
-    // Audio via AudioContext -> MediaStreamDestination (already decoded, no <video> needed)
     const dest = audioCtx.createMediaStreamDestination()
     const audioTracks = dest.stream.getAudioTracks()
     const combined = new MediaStream([...canvasStream.getVideoTracks(), ...audioTracks])
@@ -691,13 +682,9 @@ export default function Home() {
     const outChunks = []
     rec.ondataavailable = e => { if (e.data.size) outChunks.push(e.data) }
     const stopped = new Promise(r => rec.onstop = r)
-    // Decode all frames once into a map by timestamp (seconds)
     onStatus('Decoding HEVC frames with hardware decoder...')
     const frames = []
-    const decoder = new VideoDecoder({
-      output: (frame) => { frames.push(frame) },
-      error: (e) => console.warn('Decoder error', e)
-    })
+    const decoder = new VideoDecoder({ output: (frame) => { frames.push(frame) }, error: (e) => console.warn('Decoder error', e) })
     decoder.configure(config)
     for (const s of samples) {
       const chunk = new EncodedVideoChunk({ type: s.is_sync ? 'key' : 'delta', timestamp: (s.cts / timescale) * 1000000, duration: (s.duration / timescale) * 1000000, data: s.data })
@@ -708,16 +695,13 @@ export default function Home() {
     if (!frames.length) throw new Error('NO_FRAMES_DECODED')
     onStatus(`Decoded ${frames.length} frames. Recording ${clips.length} clips...`)
     rec.start(250)
-    // Play clips in real-time: draw frames + play audio slice in sync
     for (let ci = 0; ci < clips.length; ci++) {
       const c = clips[ci]
       const clipDur = c.end - c.start
       onStatus(`Recording statement ${ci+1}/${clips.length} (${Math.round(c.start)}s)...`)
-      // Audio for this clip
       const src = audioCtx.createBufferSource()
       src.buffer = audioBuffer
       src.connect(dest)
-      // Start audio at offset c.start, play clipDur
       try { src.start(0, c.start, clipDur) } catch {}
       const clipFrames = frames.filter(f => f.timestamp / 1000000 >= c.start - 0.05 && f.timestamp / 1000000 < c.end)
       const startTime = performance.now()
@@ -727,7 +711,6 @@ export default function Home() {
         if (wait > 0) await new Promise(r => setTimeout(r, Math.min(wait, 100)))
         try { ctx.drawImage(frame, 0, 0, cw, ch) } catch {}
       }
-      // Wait for clip duration
       const elapsed = performance.now() - startTime
       const remain = clipDur * 1000 - elapsed
       if (remain > 0) await new Promise(r => setTimeout(r, remain))
@@ -757,8 +740,8 @@ export default function Home() {
       try {
         result = await recordWithVideoElement(clips, fileCopy, totalHighlightSec, onStatus)
       } catch (e) {
-        if (e.message === 'NO_SUPPORTED_SOURCES' || e.message === 'NO_VIDEO_TRACK' || e.message === 'PLAY_BLOCKED') {
-          setStatus('Normal player cannot play this file (HEVC) — switching to hardware decoder, still on mobile data, no WiFi needed...')
+        if (e.message === 'NO_SUPPORTED_SOURCES' || e.message === 'PLAY_BLOCKED') {
+          setStatus('Normal player cannot play this file (HEVC) — switching to hardware decoder, still on mobile data...')
           result = await recordWithWebCodecs(clips, fileCopy, totalHighlightSec, onStatus)
         } else {
           throw e
