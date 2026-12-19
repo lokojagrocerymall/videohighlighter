@@ -535,8 +535,6 @@ export default function Home() {
     return window.MP4Box
   }
 
-  // BEST SOLUTION: Decode once (hardware) -> Encode once at 150kbps (respected) -> Mux proper MP4
-  // No MediaRecorder, no MP4Box output, no ffmpeg. Size = proportional, sync = timestamp-locked.
   async function recordHighlightNow() {
     const clipsRaw = readyClips
     const fileCopy = getWorkingFile()
@@ -546,18 +544,16 @@ export default function Home() {
       const totalHighlightSec = clips.reduce((s, c) => s + (c.end - c.start), 0)
       setHighlightUrl(null); setHighlightBlob(null); setHighlightIsMp4(false)
       setStatus(`Building highlight with hardware encoder at 150kbps... ${clips.length} clips, ~${Math.round(totalHighlightSec)}s. Expected ~${((150000 * totalHighlightSec) / 8 / 1024 / 1024 + 1).toFixed(1)} MB.`)
-
       if (!('VideoDecoder' in window) || !('VideoEncoder' in window) || !('AudioEncoder' in window)) {
         throw new Error('This browser does not support WebCodecs. Update Chrome / Samsung Internet / Edge.')
       }
-
-      // 1. Load muxer (tiny, ~50KB, mobile data OK)
-      const { Muxer, ArrayBufferTarget } = await import('https://cdn.jsdelivr.net/npm/mp4-muxer@5.2.1/build/mp4-muxer.mjs')
+      // FIX 1: webpackIgnore - stops Vercel build error
+      const { Muxer, ArrayBufferTarget } = await import(/* webpackIgnore: true */ 'https://cdn.jsdelivr.net/npm/mp4-muxer@5.2.1/build/mp4-muxer.mjs')
       const MP4Box = await loadMp4Box()
-
-      // 2. Demux original (fix: fileStart)
       const arrayBuf = await fileCopy.arrayBuffer()
-      arrayBuf.fileStart = 0
+      // FIX: fileStart via a wrapper object MP4Box can read - ArrayBuffer property assignment is unreliable
+      const bufWithStart = arrayBuf
+      try { Object.defineProperty(bufWithStart, 'fileStart', { value: 0, writable: true, configurable: true }) } catch { bufWithStart.fileStart = 0 }
       const src = MP4Box.createFile()
       const vSamples = []
       const aSamples = []
@@ -569,7 +565,7 @@ export default function Home() {
           if (aTrack && id === aTrack.id) for (const s of smps) aSamples.push(s)
         }
       })
-      src.appendBuffer(arrayBuf)
+      src.appendBuffer(bufWithStart)
       src.flush()
       await ready
       if (!vTrack) throw new Error('NO_VIDEO_TRACK')
@@ -581,52 +577,32 @@ export default function Home() {
       vSamples.sort((a, b) => a.cts - b.cts)
       aSamples.sort((a, b) => a.cts - b.cts)
       const vTs = vTrack.timescale || src.timescale || 1000
-      const aTs = aTrack ? (aTrack.timescale || src.timescale || 1000) : 1000
-
-      // 3. Decode audio once (for AudioEncoder input) - this already worked for transcription
       const audioCtx = new (window.AudioContext || window.webkitAudioContext)()
       const audioBuffer = await audioCtx.decodeAudioData(arrayBuf.slice(0))
       try { audioCtx.close() } catch {}
-
-      // 4. Muxer + Encoders - bitrate is RESPECTED here
-      const target = new ArrayBufferTarget()
-      const muxer = new Muxer({
-        target,
-        video: { codec: 'V', width: 0, height: 0, frameRate: 24 }, // width/height set below after first frame
-        audio: { codec: 'A', sampleRate: audioBuffer.sampleRate, numberOfChannels: 1 },
-        fastStart: 'in-memory',
-        firstTimestampBehavior: 'offset',
-      })
-      // We need real dimensions - get from track
       const vw0 = vTrack.video.width || 720
       const vh0 = vTrack.video.height || 1280
       let cw = vw0, ch = vh0
       if (Math.max(cw, ch) > 720) { const scale = 720 / Math.max(cw, ch); cw = Math.round(cw * scale / 2) * 2; ch = Math.round(ch * scale / 2) * 2 }
-      // Recreate muxer with correct size (mp4-muxer needs it upfront)
+      // FIX 2: only ONE muxer, with correct size upfront
       const target2 = new ArrayBufferTarget()
-      const muxer2 = new Muxer({
+      const mux = new Muxer({
         target: target2,
         video: { codec: 'V', width: cw, height: ch, frameRate: 24 },
         audio: { codec: 'A', sampleRate: audioBuffer.sampleRate, numberOfChannels: 1 },
         fastStart: 'in-memory',
         firstTimestampBehavior: 'offset',
       })
-      const mux = muxer2
-
-      // Video encoder: 150kbps = small file, guaranteed
       const vEncoder = new VideoEncoder({
         output: (chunk, meta) => mux.addVideoChunk(chunk, meta),
         error: (e) => console.warn('VEnc', e)
       })
       vEncoder.configure({ codec: 'avc1.640028', width: cw, height: ch, bitrate: 150000, framerate: 24, latencyMode: 'quality' })
-      // Audio encoder: 96kbps
       const aEncoder = new AudioEncoder({
         output: (chunk, meta) => mux.addAudioChunk(chunk, meta),
         error: (e) => console.warn('AEnc', e)
       })
       aEncoder.configure({ codec: 'mp4a.40.2', sampleRate: audioBuffer.sampleRate, numberOfChannels: 1, bitrate: 96000 })
-
-      // 5. Decode video frames (hardware)
       const frames = []
       const vDecoder = new VideoDecoder({
         output: (f) => frames.push(f),
@@ -648,18 +624,14 @@ export default function Home() {
       await vDecoder.flush()
       frames.sort((a, b) => a.timestamp - b.timestamp)
       if (!frames.length) throw new Error('NO_FRAMES_DECODED')
-
-      // 6. Encode clip by clip, timestamps shifted to 0, audio + video locked to same clock
       const canvas = document.createElement('canvas'); canvas.width = cw; canvas.height = ch
       const ctx = canvas.getContext('2d')
-      let outTimeUs = 0 // master clock, microseconds, continuous across clips - this is what fixes sync
+      let outTimeUs = 0
       const sr = audioBuffer.sampleRate
-
       for (let ci = 0; ci < clips.length; ci++) {
         const c = clips[ci]
         const clipDur = c.end - c.start
         setStatus(`Encoding clip ${ci+1}/${clips.length} (${Math.round(c.start)}s)... 150kbps, sync-locked.`)
-        // --- Audio for this clip: slice from audioBuffer, encode frame by frame ---
         const startSample = Math.floor(c.start * sr)
         const endSample = Math.min(Math.floor(c.end * sr), audioBuffer.length)
         const totalSamples = endSample - startSample
@@ -670,17 +642,16 @@ export default function Home() {
           const ch0 = audioBuffer.getChannelData(0)
           const ch1 = audioBuffer.numberOfChannels > 1 ? audioBuffer.getChannelData(1) : ch0
           for (let i = 0; i < n; i++) data[i] = (ch0[startSample + off + i] + ch1[startSample + off + i]) / 2
+          // FIX 3: AudioData needs data.buffer + correct allocationSize
           const audioData = new AudioData({
             format: 'f32-planar', sampleRate: sr, numberOfFrames: n, numberOfChannels: 1,
             timestamp: outTimeUs + Math.floor((off / sr) * 1000000),
-            data, allocationSize: n * 4
+            data: data.buffer, allocationSize: n * 4
           })
           aEncoder.encode(audioData)
           audioData.close()
         }
-        // --- Video for this clip: draw frames to canvas at 720p, encode ---
         const clipFrames = frames.filter(f => f.timestamp / 1000000 >= c.start - 0.05 && f.timestamp / 1000000 < c.end)
-        // If no frames (rare), duplicate last frame
         for (let fi = 0; fi < clipFrames.length; fi++) {
           const f = clipFrames[fi]
           const frameTimeUs = outTimeUs + Math.floor(((f.timestamp / 1000000) - c.start) * 1000000)
@@ -689,7 +660,6 @@ export default function Home() {
           vEncoder.encode(vf, { keyFrame: fi === 0 })
           vf.close()
         }
-        // If clip has fewer frames than duration (e.g. low fps source), pad with last frame so audio doesn't outrun video
         const expectedFrames = Math.floor(clipDur * 24)
         if (clipFrames.length < expectedFrames) {
           const last = clipFrames[clipFrames.length - 1]
