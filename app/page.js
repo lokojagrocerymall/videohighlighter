@@ -186,7 +186,6 @@ export default function Home() {
       const videos = document.querySelectorAll('video')
       videos.forEach(v => { try { v.pause(); v.removeAttribute('src'); v.load() } catch {} })
     } catch {}
-    // Do NOT clear fileCopy here - keep in-memory copy so user can re-record if needed
     setTranscriptPreview('')
     setReadyClips(null)
     setTimeout(() => {
@@ -200,7 +199,6 @@ export default function Home() {
     }, 1500)
   }
 
-  // FIX ONCE-AND-FOR-ALL: copy bytes IMMEDIATELY on pick. Android revokes File permission after minutes.
   async function handleFileSelect(e) {
     const picked = e.target.files[0]
     if (!picked) return
@@ -215,15 +213,12 @@ export default function Home() {
     setStatus('Locking file in... copying to memory so Android cannot revoke it. Do not leave this page.')
     try {
       const buf = await picked.arrayBuffer()
-      // In-memory Blob - NOT tied to file system, survives for hours
       const memBlob = new Blob([buf], { type: picked.type || 'video/mp4' })
       ref.current.fileCopy = memBlob
       ref.current.fileName = picked.name
-      // Keep a second copy as File for upload (also in-memory)
       ref.current.fileCopyFile = new File([buf], picked.name, { type: picked.type || 'video/mp4' })
       setStatus('File locked in ✅ (in-memory copy). Ready. Tap Generate Highlight.')
     } catch (err) {
-      // Fallback if copy fails - use original
       ref.current.fileCopy = picked
       ref.current.fileName = picked.name
       setStatus('File locked in ✅ Ready. Tap Generate Highlight.')
@@ -540,10 +535,19 @@ export default function Home() {
     return window.MP4Box
   }
 
+  // FIX 1: size - cap bitrate to original, not 350k. FIX 2: sync - mute in gaps.
+  function calcBitrates(fileCopy) {
+    const orig = Math.floor((fileCopy.size * 8) / Math.max(1, ref.current.duration || 60))
+    // Original ~150kbps for your file. Keep highlight similar, max 200k video + 96k audio.
+    const videoBps = Math.min(200000, Math.max(90000, Math.floor(orig * 0.9)))
+    return { videoBps, audioBps: 96000, orig }
+  }
+
   async function recordWithVideoElement(clips, fileCopy, totalHighlightSec, onStatus) {
     const mime = getRecorderMime()
     if (!mime) throw new Error('NO_RECORDER')
     const isMp4 = mime.includes('mp4')
+    const { videoBps, audioBps } = calcBitrates(fileCopy)
     const video = document.createElement('video')
     video.muted = false; video.playsInline = true; video.preload = 'auto'; video.controls = true
     video.style.position = 'fixed'; video.style.left = '10px'; video.style.bottom = '10px'; video.style.width = '200px'; video.style.zIndex = '9999'; video.style.background = 'black'
@@ -572,14 +576,13 @@ export default function Home() {
     let rafId = null
     const drawLoop = () => { try { if (!video.paused && !video.ended) ctx.drawImage(video, 0, 0, canvas.width, canvas.height) } catch {}; rafId = requestAnimationFrame(drawLoop) }
     drawLoop()
-    const canvasStream = canvas.captureStream ? canvas.captureStream(30) : null
+    const canvasStream = canvas.captureStream ? canvas.captureStream(24) : null
     if (!canvasStream) throw new Error('NO_CANVAS_CAPTURE')
     const videoTracks = canvasStream.getVideoTracks()
-    const origBitrate = Math.floor((fileCopy.size * 8) / Math.max(1, ref.current.duration || 60))
-    const smartBitrate = Math.min(350000, Math.max(100000, Math.floor(origBitrate * 0.7)))
     video.currentTime = clips[0].start
     await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
     video.playbackRate = 1
+    video.muted = false
     try { await video.play() } catch { video.muted = true; await video.play(); setTimeout(() => { video.muted = false }, 500) }
     const t0 = video.currentTime
     await new Promise(r => setTimeout(r, 1000))
@@ -589,7 +592,7 @@ export default function Home() {
     try { const s = video.captureStream ? video.captureStream() : video.mozCaptureStream ? video.mozCaptureStream() : null; if (s && s.getAudioTracks().length) audioStream = new MediaStream(s.getAudioTracks()) } catch {}
     const audioTracks = audioStream ? audioStream.getAudioTracks() : []
     const combined = new MediaStream([...videoTracks, ...audioTracks])
-    const rec = new MediaRecorder(combined, { mimeType: mime, videoBitsPerSecond: smartBitrate })
+    const rec = new MediaRecorder(combined, { mimeType: mime, videoBitsPerSecond: videoBps, audioBitsPerSecond: audioBps })
     const outChunks = []
     rec.ondataavailable = e => { if (e.data.size) outChunks.push(e.data) }
     const stopped = new Promise(r => rec.onstop = r)
@@ -600,11 +603,19 @@ export default function Home() {
         const gapSec = c.start - clips[i-1].end
         onStatus(`Statement ${i} finished. Fast-forwarding ${Math.round(gapSec)}s to next...`)
         try { if (rec.state === 'recording') rec.pause() } catch {}
+        // SYNC FIX: mute + pause audio during gap, so gap audio never bleeds in
+        const wasMuted = video.muted
+        video.muted = true
         video.playbackRate = 8
         if (video.paused) { try { await video.play() } catch {} }
         await new Promise(r => { const check = () => { if (video.currentTime >= c.start - 0.2 || video.ended) { r() } else setTimeout(check, 100) }; check() })
-        video.playbackRate = 1; await new Promise(r => setTimeout(r, 300))
+        video.playbackRate = 1
+        video.muted = wasMuted
+        await new Promise(r => setTimeout(r, 300))
         if (video.currentTime < c.start) { await new Promise(r => { const check = () => { if (video.currentTime >= c.start) { r() } else setTimeout(check, 100) }; check() }) }
+        // Small re-sync: seek exactly to clip start
+        video.currentTime = c.start
+        await new Promise(r => { video.onseeked = r; setTimeout(r, 300) })
         try { if (rec.state === 'paused') rec.resume() } catch {}
         await new Promise(r => setTimeout(r, 200))
       }
@@ -672,13 +683,14 @@ export default function Home() {
     cw = Math.max(160, Math.round(cw / 2) * 2); ch = Math.max(160, Math.round(ch / 2) * 2)
     const canvas = document.createElement('canvas'); canvas.width = cw; canvas.height = ch; canvas.style.display = 'none'; document.body.appendChild(canvas)
     const ctx = canvas.getContext('2d')
-    const canvasStream = canvas.captureStream(30)
+    const canvasStream = canvas.captureStream(24)
     const mime = getRecorderMime()
     const isMp4 = mime.includes('mp4')
+    const { videoBps, audioBps } = calcBitrates(fileCopy)
     const dest = audioCtx.createMediaStreamDestination()
     const audioTracks = dest.stream.getAudioTracks()
     const combined = new MediaStream([...canvasStream.getVideoTracks(), ...audioTracks])
-    const rec = new MediaRecorder(combined, { mimeType: mime, videoBitsPerSecond: 300000 })
+    const rec = new MediaRecorder(combined, { mimeType: mime, videoBitsPerSecond: videoBps, audioBitsPerSecond: audioBps })
     const outChunks = []
     rec.ondataavailable = e => { if (e.data.size) outChunks.push(e.data) }
     const stopped = new Promise(r => rec.onstop = r)
@@ -702,18 +714,24 @@ export default function Home() {
       const src = audioCtx.createBufferSource()
       src.buffer = audioBuffer
       src.connect(dest)
-      try { src.start(0, c.start, clipDur) } catch {}
+      // SYNC FIX: use AudioContext clock as master, not wall-clock
+      const audioStartTime = audioCtx.currentTime + 0.1
+      try { src.start(audioStartTime, c.start, clipDur) } catch {}
       const clipFrames = frames.filter(f => f.timestamp / 1000000 >= c.start - 0.05 && f.timestamp / 1000000 < c.end)
-      const startTime = performance.now()
       for (const frame of clipFrames) {
-        const targetMs = ((frame.timestamp / 1000000) - c.start) * 1000
-        const wait = targetMs - (performance.now() - startTime)
-        if (wait > 0) await new Promise(r => setTimeout(r, Math.min(wait, 100)))
+        const targetAudioTime = audioStartTime + ((frame.timestamp / 1000000) - c.start)
+        // Wait until audio clock reaches this frame's time
+        while (audioCtx.currentTime < targetAudioTime) {
+          const waitMs = Math.max(0, (targetAudioTime - audioCtx.currentTime) * 1000)
+          if (waitMs <= 0) break
+          await new Promise(r => setTimeout(r, Math.min(waitMs, 20)))
+        }
         try { ctx.drawImage(frame, 0, 0, cw, ch) } catch {}
       }
-      const elapsed = performance.now() - startTime
-      const remain = clipDur * 1000 - elapsed
-      if (remain > 0) await new Promise(r => setTimeout(r, remain))
+      // Wait until audio for this clip finishes
+      while (audioCtx.currentTime < audioStartTime + clipDur) {
+        await new Promise(r => setTimeout(r, 20))
+      }
       try { src.stop() } catch {}
     }
     try { if (rec.state !== 'inactive') rec.stop() } catch {}
