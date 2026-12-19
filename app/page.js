@@ -542,10 +542,43 @@ export default function Home() {
       video.playsInline = true
       video.preload = 'auto'
       video.controls = true
-      video.src = URL.createObjectURL(fileCopy)
+      // FIX for "element has no supported sources": use a fresh Blob with explicit type, keep the object URL alive until recording ends, and never revoke it early. The old code reused the File object after decodeAudioData / revokeObjectURL had invalidated it on some Android browsers.
+      const freshBlob = new Blob([fileCopy], { type: fileCopy.type || 'video/mp4' })
+      const blobUrl = URL.createObjectURL(freshBlob)
+      video.src = blobUrl
       video.style.position = 'fixed'; video.style.left = '10px'; video.style.bottom = '10px'; video.style.width = '200px'; video.style.zIndex = '9999'; video.style.background = 'black'
       document.body.appendChild(video)
-      await new Promise((res) => { video.onloadedmetadata = res; setTimeout(res, 5000) })
+      let loadFailed = false
+      video.onerror = () => { loadFailed = true }
+      await new Promise((res) => {
+        let done = false
+        const finish = () => { if (!done) { done = true; res() } }
+        video.onloadedmetadata = finish
+        video.oncanplay = finish
+        video.onerror = () => { loadFailed = true; finish() }
+        setTimeout(finish, 8000)
+      })
+      if (loadFailed || !video.videoWidth) {
+        // One retry with a second fresh URL - some Android browsers fail the first object URL after a previous revoke
+        try { URL.revokeObjectURL(blobUrl) } catch {}
+        const retryBlob = new Blob([fileCopy], { type: fileCopy.type || 'video/mp4' })
+        const retryUrl = URL.createObjectURL(retryBlob)
+        video.src = retryUrl
+        video.load()
+        await new Promise((res) => {
+          let done = false
+          const finish = () => { if (!done) { done = true; res() } }
+          video.onloadedmetadata = finish
+          video.oncanplay = finish
+          video.onerror = finish
+          setTimeout(finish, 8000)
+        })
+        if (!video.videoWidth) {
+          try { video.remove() } catch {}
+          setStatus('Highlight ERROR: This video file cannot be played by this browser (no supported sources). Re-save it in your Gallery / CapCut as MP4 H.264, then try again.')
+          return
+        }
+      }
       let vw = video.videoWidth || 0
       let vh = video.videoHeight || 0
       if (vw < 100 || vh < 100) {
@@ -574,40 +607,33 @@ export default function Home() {
         rafId = requestAnimationFrame(drawLoop)
       }
       drawLoop()
-      const audioCtx = new (window.AudioContext || window.webkitAudioContext)()
-      let audioDest = null
-      let audioStream = null
-      try {
-        const srcNode = audioCtx.createMediaElementSource(video)
-        audioDest = audioCtx.createMediaStreamDestination()
-        srcNode.connect(audioDest); srcNode.connect(audioCtx.destination)
-        audioStream = audioDest.stream
-      } catch (e) {
-        try {
-          const s = video.captureStream ? video.captureStream() : video.mozCaptureStream ? video.mozCaptureStream() : null
-          if (s) audioStream = new MediaStream(s.getAudioTracks())
-        } catch {}
-      }
+      // FIX: Do NOT use createMediaElementSource here - on Android it locks the element and throws "element has no supported sources" on the 2nd use. Use captureStream AFTER play starts, same as the working low-memory path.
       const canvasStream = canvas.captureStream ? canvas.captureStream(30) : null
       if (!canvasStream) { video.remove(); canvas.remove(); setStatus('ERROR: This browser does not support canvas capture. Please update your browser.'); return }
       const videoTracks = canvasStream.getVideoTracks()
-      const audioTracks = audioStream ? audioStream.getAudioTracks() : []
-      const combined = new MediaStream([...videoTracks, ...audioTracks])
       const origBitrate = Math.floor((fileCopy.size * 8) / Math.max(1, ref.current.duration || 60))
       const smartBitrate = Math.min(350000, Math.max(100000, Math.floor(origBitrate * 0.7)))
+      video.currentTime = clips[0].start
+      await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
+      video.playbackRate = 1
+      try { await video.play() } catch { video.muted = true; await video.play(); setTimeout(() => { video.muted = false }, 500) }
+      const t0 = video.currentTime
+      await new Promise(r => setTimeout(r, 1000))
+      if (video.paused || video.currentTime === t0) { try { cancelAnimationFrame(rafId); video.remove(); canvas.remove() } catch {}; setStatus('Video is still blocked. Tap small video at bottom-left to PLAY it, then tap Record again.'); return }
+      await new Promise(r => setTimeout(r, 300))
+      // Capture audio AFTER play - audio track only exists after video is moving
+      let audioStream = null
+      try {
+        const s = video.captureStream ? video.captureStream() : video.mozCaptureStream ? video.mozCaptureStream() : null
+        if (s && s.getAudioTracks().length) audioStream = new MediaStream(s.getAudioTracks())
+      } catch {}
+      const audioTracks = audioStream ? audioStream.getAudioTracks() : []
+      const combined = new MediaStream([...videoTracks, ...audioTracks])
       const recOptions = mime ? { mimeType: mime, videoBitsPerSecond: smartBitrate } : { videoBitsPerSecond: smartBitrate }
       const rec = new MediaRecorder(combined, recOptions)
       const outChunks = []
       rec.ondataavailable = e => { if (e.data.size) outChunks.push(e.data) }
       const stopped = new Promise(r => rec.onstop = r)
-      video.currentTime = clips[0].start
-      await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
-      video.playbackRate = 1
-      try { await audioCtx.resume(); await video.play() } catch { video.muted = true; await video.play(); setTimeout(() => { video.muted = false }, 500) }
-      const t0 = video.currentTime
-      await new Promise(r => setTimeout(r, 1000))
-      if (video.paused || video.currentTime === t0) { try { cancelAnimationFrame(rafId); video.remove(); canvas.remove() } catch {}; setStatus('Video is still blocked. Tap small video at bottom-left to PLAY it, then tap Record again.'); return }
-      await new Promise(r => setTimeout(r, 300))
       rec.start(250)
       for (let i = 0; i < clips.length; i++) {
         const c = clips[i]
@@ -635,7 +661,8 @@ export default function Home() {
       }
       try { if (rec.state !== 'inactive') rec.stop() } catch {}
       await stopped
-      try { cancelAnimationFrame(rafId); video.pause(); video.remove(); canvas.remove(); audioCtx.close() } catch {}
+      try { cancelAnimationFrame(rafId); video.pause(); video.remove(); canvas.remove() } catch {}
+      try { URL.revokeObjectURL(video.src) } catch {}
       let blob = new Blob(outChunks, { type: isMp4 ? 'video/mp4' : 'video/webm' })
       outChunks.length = 0
       if (isMp4) { setStatus('Fixing timer instantly (patching ALL duration boxes, 2s)...'); blob = await patchMp4DurationFast(blob, totalHighlightSec) }
