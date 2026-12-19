@@ -555,8 +555,8 @@ export default function Home() {
       }
       let cw = vw
       let ch = vh
-      if (Math.max(cw, ch) > 1280) {
-        const scale = 1280 / Math.max(cw, ch)
+      if (Math.max(cw, ch) > 720) {
+        const scale = 720 / Math.max(cw, ch)
         cw = Math.round(cw * scale)
         ch = Math.round(ch * scale)
       }
@@ -594,7 +594,7 @@ export default function Home() {
       const audioTracks = audioStream ? audioStream.getAudioTracks() : []
       const combined = new MediaStream([...videoTracks, ...audioTracks])
       const origBitrate = Math.floor((fileCopy.size * 8) / Math.max(1, ref.current.duration || 60))
-      const smartBitrate = Math.min(800000, Math.max(150000, origBitrate))
+      const smartBitrate = Math.min(350000, Math.max(100000, Math.floor(origBitrate * 0.7)))
       const recOptions = mime ? { mimeType: mime, videoBitsPerSecond: smartBitrate } : { videoBitsPerSecond: smartBitrate }
       const rec = new MediaRecorder(combined, recOptions)
       const outChunks = []
