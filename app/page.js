@@ -534,39 +534,36 @@ export default function Home() {
       video.playsInline = true
       video.preload = 'auto'
       video.controls = true
-      // FIX ONLY: "element has no supported sources" - fresh Blob + keep URL alive, NO createMediaElementSource, use captureStream() AFTER play
-      const freshBlob = new Blob([fileCopy], { type: fileCopy.type || 'video/mp4' })
-      const blobUrl = URL.createObjectURL(freshBlob)
-      video.src = blobUrl
+      // FIX: use File DIRECTLY - do NOT re-wrap in new Blob with forced type. That was breaking Android Chrome.
+      // Try 1: direct File. Try 2: Blob with empty type (browser sniffs). Keep URL alive until done.
+      let blobUrl = null
+      const tryLoad = async (url) => {
+        video.src = url
+        video.load()
+        return await new Promise((res) => {
+          let done = false
+          const finish = (ok) => { if (!done) { done = true; res(ok) } }
+          video.onloadedmetadata = () => finish(true)
+          video.oncanplay = () => finish(true)
+          video.onerror = () => finish(false)
+          setTimeout(() => finish(!!video.videoWidth), 8000)
+        })
+      }
       video.style.position = 'fixed'; video.style.left = '10px'; video.style.bottom = '10px'; video.style.width = '200px'; video.style.zIndex = '9999'; video.style.background = 'black'
       document.body.appendChild(video)
-      let loadFailed = false
-      await new Promise((res) => {
-        let done = false
-        const finish = () => { if (!done) { done = true; res() } }
-        video.onloadedmetadata = finish
-        video.oncanplay = finish
-        video.onerror = () => { loadFailed = true; finish() }
-        setTimeout(finish, 8000)
-      })
-      if (loadFailed || !video.videoWidth) {
+      blobUrl = URL.createObjectURL(fileCopy)
+      let loaded = await tryLoad(blobUrl)
+      if (!loaded || !video.videoWidth) {
         try { URL.revokeObjectURL(blobUrl) } catch {}
-        const retryBlob = new Blob([fileCopy], { type: fileCopy.type || 'video/mp4' })
-        video.src = URL.createObjectURL(retryBlob)
-        video.load()
-        await new Promise((res) => {
-          let done = false
-          const finish = () => { if (!done) { done = true; res() } }
-          video.onloadedmetadata = finish
-          video.oncanplay = finish
-          video.onerror = finish
-          setTimeout(finish, 8000)
-        })
-        if (!video.videoWidth) {
-          try { video.remove() } catch {}
-          setStatus('Highlight ERROR: This video file cannot be played by this browser (no supported sources). Re-save it in your Gallery / CapCut as MP4 H.264, then try again.')
-          return
-        }
+        const sniffBlob = new Blob([fileCopy], { type: '' })
+        blobUrl = URL.createObjectURL(sniffBlob)
+        loaded = await tryLoad(blobUrl)
+      }
+      if (!loaded || !video.videoWidth) {
+        try { URL.revokeObjectURL(blobUrl) } catch {}
+        try { video.remove() } catch {}
+        setStatus('Highlight ERROR: This video file cannot be played by this browser (no supported sources). Re-save it in your Gallery / CapCut as MP4 H.264, then try again.')
+        return
       }
       let vw = video.videoWidth || 0
       let vh = video.videoHeight || 0
@@ -649,7 +646,7 @@ export default function Home() {
       try { if (rec.state !== 'inactive') rec.stop() } catch {}
       await stopped
       try { cancelAnimationFrame(rafId); video.pause(); video.remove(); canvas.remove() } catch {}
-      try { URL.revokeObjectURL(video.src) } catch {}
+      try { URL.revokeObjectURL(blobUrl) } catch {}
       let blob = new Blob(outChunks, { type: isMp4 ? 'video/mp4' : 'video/webm' })
       outChunks.length = 0
       if (isMp4) { setStatus('Fixing timer instantly (patching ALL duration boxes, 2s)...'); blob = await patchMp4DurationFast(blob, totalHighlightSec) }
