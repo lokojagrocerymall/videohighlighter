@@ -517,7 +517,233 @@ export default function Home() {
       setStatus(`AI picked ${clips.length} clips, total ${totalSec}s (target ${targetHighlightSeconds(duration)}s, low-memory mode). Now TAP green Record below.`)
     } catch (e) { setStatus('Highlight ERROR: ' + (e?.message || String(e))); console.error(e) }
   }
-    async function recordHighlightNow() {
+    // --- UNIVERSAL RECORD: no ffmpeg, no big download, works on mobile data ---
+  async function loadMp4Box() {
+    if (window.MP4Box) return window.MP4Box
+    await new Promise((res, rej) => {
+      const s = document.createElement('script')
+      s.src = 'https://cdn.jsdelivr.net/npm/mp4box@0.5.2/dist/mp4box.all.min.js'
+      s.onload = res; s.onerror = rej
+      document.head.appendChild(s)
+    })
+    return window.MP4Box
+  }
+
+  async function recordWithVideoElement(clips, fileCopy, totalHighlightSec, onStatus) {
+    // Returns {blob, isMp4} or throws 'NO_SUPPORTED_SOURCES'
+    const mime = getRecorderMime()
+    if (!mime) throw new Error('NO_RECORDER')
+    const isMp4 = mime.includes('mp4')
+    const video = document.createElement('video')
+    video.muted = false; video.playsInline = true; video.preload = 'auto'; video.controls = true
+    video.style.position = 'fixed'; video.style.left = '10px'; video.style.bottom = '10px'; video.style.width = '200px'; video.style.zIndex = '9999'; video.style.background = 'black'
+    document.body.appendChild(video)
+    const blobUrl = URL.createObjectURL(fileCopy)
+    video.src = blobUrl
+    const loaded = await new Promise((res) => {
+      let done = false
+      const finish = (ok) => { if (!done) { done = true; res(ok) } }
+      video.onloadedmetadata = () => finish(true)
+      video.oncanplay = () => finish(true)
+      video.onerror = () => finish(false)
+      setTimeout(() => finish(!!video.videoWidth), 6000)
+    })
+    if (!loaded || !video.videoWidth) {
+      try { URL.revokeObjectURL(blobUrl) } catch {}
+      try { video.remove() } catch {}
+      throw new Error('NO_SUPPORTED_SOURCES')
+    }
+    let vw = video.videoWidth || 720, vh = video.videoHeight || 1280
+    let cw = vw, ch = vh
+    if (Math.max(cw, ch) > 720) { const scale = 720 / Math.max(cw, ch); cw = Math.round(cw * scale); ch = Math.round(ch * scale) }
+    cw = Math.max(160, Math.round(cw / 2) * 2); ch = Math.max(160, Math.round(ch / 2) * 2)
+    const canvas = document.createElement('canvas'); canvas.width = cw; canvas.height = ch; canvas.style.display = 'none'; document.body.appendChild(canvas)
+    const ctx = canvas.getContext('2d')
+    let rafId = null
+    const drawLoop = () => { try { if (!video.paused && !video.ended) ctx.drawImage(video, 0, 0, canvas.width, canvas.height) } catch {}; rafId = requestAnimationFrame(drawLoop) }
+    drawLoop()
+    const canvasStream = canvas.captureStream ? canvas.captureStream(30) : null
+    if (!canvasStream) throw new Error('NO_CANVAS_CAPTURE')
+    const videoTracks = canvasStream.getVideoTracks()
+    const origBitrate = Math.floor((fileCopy.size * 8) / Math.max(1, ref.current.duration || 60))
+    const smartBitrate = Math.min(350000, Math.max(100000, Math.floor(origBitrate * 0.7)))
+    video.currentTime = clips[0].start
+    await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
+    video.playbackRate = 1
+    try { await video.play() } catch { video.muted = true; await video.play(); setTimeout(() => { video.muted = false }, 500) }
+    const t0 = video.currentTime
+    await new Promise(r => setTimeout(r, 1000))
+    if (video.paused || video.currentTime === t0) throw new Error('PLAY_BLOCKED')
+    await new Promise(r => setTimeout(r, 300))
+    let audioStream = null
+    try { const s = video.captureStream ? video.captureStream() : video.mozCaptureStream ? video.mozCaptureStream() : null; if (s && s.getAudioTracks().length) audioStream = new MediaStream(s.getAudioTracks()) } catch {}
+    const audioTracks = audioStream ? audioStream.getAudioTracks() : []
+    const combined = new MediaStream([...videoTracks, ...audioTracks])
+    const rec = new MediaRecorder(combined, { mimeType: mime, videoBitsPerSecond: smartBitrate })
+    const outChunks = []
+    rec.ondataavailable = e => { if (e.data.size) outChunks.push(e.data) }
+    const stopped = new Promise(r => rec.onstop = r)
+    rec.start(250)
+    for (let i = 0; i < clips.length; i++) {
+      const c = clips[i]; const clipLen = c.end - c.start
+      if (i > 0) {
+        const gapSec = c.start - clips[i-1].end
+        onStatus(`Statement ${i} finished. Fast-forwarding ${Math.round(gapSec)}s to next...`)
+        try { if (rec.state === 'recording') rec.pause() } catch {}
+        video.playbackRate = 8
+        if (video.paused) { try { await video.play() } catch {} }
+        await new Promise(r => { const check = () => { if (video.currentTime >= c.start - 0.2 || video.ended) { r() } else setTimeout(check, 100) }; check() })
+        video.playbackRate = 1; await new Promise(r => setTimeout(r, 300))
+        if (video.currentTime < c.start) { await new Promise(r => { const check = () => { if (video.currentTime >= c.start) { r() } else setTimeout(check, 100) }; check() }) }
+        try { if (rec.state === 'paused') rec.resume() } catch {}
+        await new Promise(r => setTimeout(r, 200))
+      }
+      onStatus(`Recording statement ${i+1}/${clips.length} (${Math.round(c.start)}s)...`)
+      await new Promise(r => {
+        const startedAt = Date.now(); const maxWait = (clipLen + 10) * 1000
+        const check = () => { if (video.currentTime >= c.end || video.ended) { r() } else if (Date.now() - startedAt > maxWait) { r() } else setTimeout(check, 200) }
+        check()
+      })
+    }
+    try { if (rec.state !== 'inactive') rec.stop() } catch {}
+    await stopped
+    try { cancelAnimationFrame(rafId); video.pause(); video.remove(); canvas.remove() } catch {}
+    try { URL.revokeObjectURL(blobUrl) } catch {}
+    let blob = new Blob(outChunks, { type: isMp4 ? 'video/mp4' : 'video/webm' })
+    if (isMp4) blob = await patchMp4DurationFast(blob, totalHighlightSec)
+    return { blob, isMp4, cw, ch }
+  }
+
+  async function recordWithWebCodecs(clips, fileCopy, totalHighlightSec, onStatus) {
+    // HEVC path: hardware decoder via WebCodecs, tiny mp4box demuxer only. No ffmpeg.
+    if (!('VideoDecoder' in window)) throw new Error('NO_WEBCODECS')
+    onStatus('Your file is HEVC — using phone hardware decoder (small load, works on mobile data)...')
+    const MP4Box = await loadMp4Box()
+    const arrayBuf = await fileCopy.arrayBuffer()
+    const audioCtx = new (window.AudioContext || window.webkitAudioContext)()
+    const audioBuffer = await audioCtx.decodeAudioData(arrayBuf.slice(0))
+    // Demux video track
+    const mp4boxfile = MP4Box.createFile()
+    const samples = []
+    let videoTrack = null, videoDesc = null, timescale = 0
+    const ready = new Promise((res) => {
+      mp4boxfile.onReady = (info) => {
+        videoTrack = info.videoTracks[0]
+        timescale = info.timescale
+        if (videoTrack) {
+          const trak = mp4boxfile.getTrackById(videoTrack.id)
+          // Build decoder config from avcC / hvcC
+          const entry = trak.mdia.minf.stbl.stsd.entries[0]
+          const box = entry.avcC || entry.hvcC || entry.vpcC || entry.av1C
+          let desc = null
+          if (box) {
+            const stream = new DataView(new ArrayBuffer(0))
+            // MP4Box gives raw box data via entry
+            try { desc = box.data ? new Uint8Array(box.data) : null } catch {}
+          }
+          videoDesc = desc
+        }
+        res()
+      }
+      mp4boxfile.onSamples = (id, user, smps) => { for (const s of smps) samples.push(s) }
+    })
+    mp4boxfile.appendBuffer(arrayBuf)
+    mp4boxfile.flush()
+    await ready
+    if (!videoTrack) throw new Error('NO_VIDEO_TRACK')
+    mp4boxfile.setExtractionOptions(videoTrack.id, null, { nbSamples: 100000 })
+    mp4boxfile.start()
+    // Wait a bit for samples
+    await new Promise(r => setTimeout(r, 800))
+    try { mp4boxfile.stop() } catch {}
+    samples.sort((a, b) => a.cts - b.cts)
+    const codec = videoTrack.codec || 'avc1.640028'
+    // Map HEVC codec string for WebCodecs: hvc1 -> hev1 style, WebCodecs wants 'hvc1.1.6.L120.90' etc - use track codec as-is, fallback to hev1
+    let codecString = codec
+    if (codec.startsWith('hvc1') || codec.startsWith('hev1')) {
+      // Try to get full codec from track
+      codecString = codec
+    }
+    const config = { codec: codecString, codedWidth: videoTrack.video.width, codedHeight: videoTrack.video.height, description: videoDesc || undefined }
+    const support = await VideoDecoder.isConfigSupported(config).catch(() => ({ supported: false }))
+    if (!support.supported) {
+      // Try generic HEVC
+      const alt = { codec: 'hev1.1.6.L120.90', codedWidth: videoTrack.video.width, codedHeight: videoTrack.video.height, description: videoDesc || undefined }
+      const altSupport = await VideoDecoder.isConfigSupported(alt).catch(() => ({ supported: false }))
+      if (!altSupport.supported) throw new Error('HEVC_NOT_SUPPORTED_BY_HARDWARE')
+      config.codec = alt.codec
+    }
+    // Canvas setup 720p max
+    let vw = videoTrack.video.width || 720, vh = videoTrack.video.height || 1280
+    let cw = vw, ch = vh
+    if (Math.max(cw, ch) > 720) { const scale = 720 / Math.max(cw, ch); cw = Math.round(cw * scale); ch = Math.round(ch * scale) }
+    cw = Math.max(160, Math.round(cw / 2) * 2); ch = Math.max(160, Math.round(ch / 2) * 2)
+    const canvas = document.createElement('canvas'); canvas.width = cw; canvas.height = ch; canvas.style.display = 'none'; document.body.appendChild(canvas)
+    const ctx = canvas.getContext('2d')
+    const canvasStream = canvas.captureStream(30)
+    const mime = getRecorderMime()
+    const isMp4 = mime.includes('mp4')
+    // Audio via AudioContext -> MediaStreamDestination (already decoded, no <video> needed)
+    const dest = audioCtx.createMediaStreamDestination()
+    const audioTracks = dest.stream.getAudioTracks()
+    const combined = new MediaStream([...canvasStream.getVideoTracks(), ...audioTracks])
+    const rec = new MediaRecorder(combined, { mimeType: mime, videoBitsPerSecond: 300000 })
+    const outChunks = []
+    rec.ondataavailable = e => { if (e.data.size) outChunks.push(e.data) }
+    const stopped = new Promise(r => rec.onstop = r)
+    // Decode all frames once into a map by timestamp (seconds)
+    onStatus('Decoding HEVC frames with hardware decoder...')
+    const frames = []
+    const decoder = new VideoDecoder({
+      output: (frame) => { frames.push(frame) },
+      error: (e) => console.warn('Decoder error', e)
+    })
+    decoder.configure(config)
+    for (const s of samples) {
+      const chunk = new EncodedVideoChunk({ type: s.is_sync ? 'key' : 'delta', timestamp: (s.cts / timescale) * 1000000, duration: (s.duration / timescale) * 1000000, data: s.data })
+      decoder.decode(chunk)
+    }
+    await decoder.flush()
+    frames.sort((a, b) => a.timestamp - b.timestamp)
+    if (!frames.length) throw new Error('NO_FRAMES_DECODED')
+    onStatus(`Decoded ${frames.length} frames. Recording ${clips.length} clips...`)
+    rec.start(250)
+    // Play clips in real-time: draw frames + play audio slice in sync
+    for (let ci = 0; ci < clips.length; ci++) {
+      const c = clips[ci]
+      const clipDur = c.end - c.start
+      onStatus(`Recording statement ${ci+1}/${clips.length} (${Math.round(c.start)}s)...`)
+      // Audio for this clip
+      const src = audioCtx.createBufferSource()
+      src.buffer = audioBuffer
+      src.connect(dest)
+      // Start audio at offset c.start, play clipDur
+      try { src.start(0, c.start, clipDur) } catch {}
+      const clipFrames = frames.filter(f => f.timestamp / 1000000 >= c.start - 0.05 && f.timestamp / 1000000 < c.end)
+      const startTime = performance.now()
+      for (const frame of clipFrames) {
+        const targetMs = ((frame.timestamp / 1000000) - c.start) * 1000
+        const wait = targetMs - (performance.now() - startTime)
+        if (wait > 0) await new Promise(r => setTimeout(r, Math.min(wait, 100)))
+        try { ctx.drawImage(frame, 0, 0, cw, ch) } catch {}
+      }
+      // Wait for clip duration
+      const elapsed = performance.now() - startTime
+      const remain = clipDur * 1000 - elapsed
+      if (remain > 0) await new Promise(r => setTimeout(r, remain))
+      try { src.stop() } catch {}
+    }
+    try { if (rec.state !== 'inactive') rec.stop() } catch {}
+    await stopped
+    for (const f of frames) { try { f.close() } catch {} }
+    try { canvas.remove() } catch {}
+    try { audioCtx.close() } catch {}
+    let blob = new Blob(outChunks, { type: isMp4 ? 'video/mp4' : 'video/webm' })
+    if (isMp4) blob = await patchMp4DurationFast(blob, totalHighlightSec)
+    return { blob, isMp4, cw, ch }
+  }
+
+  async function recordHighlightNow() {
     const clipsRaw = readyClips
     const fileCopy = getWorkingFile()
     if (!clipsRaw || !fileCopy) return alert('Tap Generate Highlight first')
@@ -525,134 +751,22 @@ export default function Home() {
       const clips = [...clipsRaw].sort((a, b) => a.start - b.start)
       const totalHighlightSec = clips.reduce((s, c) => s + (c.end - c.start), 0)
       setHighlightUrl(null); setHighlightBlob(null); setHighlightIsMp4(false)
-      const mime = getRecorderMime()
-      if (!mime) { setStatus('ERROR: This browser cannot record video. Please update your browser.'); return }
-      const isMp4 = mime.includes('mp4')
-      setStatus(`Recording ONE file in ${isMp4 ? 'MP4' : 'WebM'}... ${clips.length} complete statements, total ~${Math.round(totalHighlightSec)}s.`)
-      const video = document.createElement('video')
-      video.muted = false
-      video.playsInline = true
-      video.preload = 'auto'
-      video.controls = true
-      // FIX: use File DIRECTLY - do NOT re-wrap in new Blob with forced type. That was breaking Android Chrome.
-      // Try 1: direct File. Try 2: Blob with empty type (browser sniffs). Keep URL alive until done.
-      let blobUrl = null
-      const tryLoad = async (url) => {
-        video.src = url
-        video.load()
-        return await new Promise((res) => {
-          let done = false
-          const finish = (ok) => { if (!done) { done = true; res(ok) } }
-          video.onloadedmetadata = () => finish(true)
-          video.oncanplay = () => finish(true)
-          video.onerror = () => finish(false)
-          setTimeout(() => finish(!!video.videoWidth), 8000)
-        })
-      }
-      video.style.position = 'fixed'; video.style.left = '10px'; video.style.bottom = '10px'; video.style.width = '200px'; video.style.zIndex = '9999'; video.style.background = 'black'
-      document.body.appendChild(video)
-      blobUrl = URL.createObjectURL(fileCopy)
-      let loaded = await tryLoad(blobUrl)
-      if (!loaded || !video.videoWidth) {
-        try { URL.revokeObjectURL(blobUrl) } catch {}
-        const sniffBlob = new Blob([fileCopy], { type: '' })
-        blobUrl = URL.createObjectURL(sniffBlob)
-        loaded = await tryLoad(blobUrl)
-      }
-      if (!loaded || !video.videoWidth) {
-        try { URL.revokeObjectURL(blobUrl) } catch {}
-        try { video.remove() } catch {}
-        setStatus('Highlight ERROR: This video file cannot be played by this browser (no supported sources). Re-save it in your Gallery / CapCut as MP4 H.264, then try again.')
-        return
-      }
-      let vw = video.videoWidth || 0
-      let vh = video.videoHeight || 0
-      if (vw < 100 || vh < 100) {
-        await new Promise(r => setTimeout(r, 500))
-        vw = video.videoWidth || 720
-        vh = video.videoHeight || 1280
-      }
-      let cw = vw
-      let ch = vh
-      if (Math.max(cw, ch) > 720) {
-        const scale = 720 / Math.max(cw, ch)
-        cw = Math.round(cw * scale)
-        ch = Math.round(ch * scale)
-      }
-      cw = Math.max(160, Math.round(cw / 2) * 2)
-      ch = Math.max(160, Math.round(ch / 2) * 2)
-      const canvas = document.createElement('canvas')
-      canvas.width = cw
-      canvas.height = ch
-      canvas.style.display = 'none'
-      document.body.appendChild(canvas)
-      const ctx = canvas.getContext('2d')
-      let rafId = null
-      const drawLoop = () => {
-        try { if (!video.paused && !video.ended) ctx.drawImage(video, 0, 0, canvas.width, canvas.height) } catch {}
-        rafId = requestAnimationFrame(drawLoop)
-      }
-      drawLoop()
-      const canvasStream = canvas.captureStream ? canvas.captureStream(30) : null
-      if (!canvasStream) { video.remove(); canvas.remove(); setStatus('ERROR: This browser does not support canvas capture. Please update your browser.'); return }
-      const videoTracks = canvasStream.getVideoTracks()
-      const origBitrate = Math.floor((fileCopy.size * 8) / Math.max(1, ref.current.duration || 60))
-      const smartBitrate = Math.min(350000, Math.max(100000, Math.floor(origBitrate * 0.7)))
-      video.currentTime = clips[0].start
-      await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
-      video.playbackRate = 1
-      try { await video.play() } catch { video.muted = true; await video.play(); setTimeout(() => { video.muted = false }, 500) }
-      const t0 = video.currentTime
-      await new Promise(r => setTimeout(r, 1000))
-      if (video.paused || video.currentTime === t0) { try { cancelAnimationFrame(rafId); video.remove(); canvas.remove() } catch {}; setStatus('Video is still blocked. Tap small video at bottom-left to PLAY it, then tap Record again.'); return }
-      await new Promise(r => setTimeout(r, 300))
-      let audioStream = null
+      const onStatus = (s) => setStatus(s)
+      setStatus(`Recording ONE file... ${clips.length} complete statements, total ~${Math.round(totalHighlightSec)}s.`)
+      let result = null
       try {
-        const s = video.captureStream ? video.captureStream() : video.mozCaptureStream ? video.mozCaptureStream() : null
-        if (s && s.getAudioTracks().length) audioStream = new MediaStream(s.getAudioTracks())
-      } catch {}
-      const audioTracks = audioStream ? audioStream.getAudioTracks() : []
-      const combined = new MediaStream([...videoTracks, ...audioTracks])
-      const recOptions = mime ? { mimeType: mime, videoBitsPerSecond: smartBitrate } : { videoBitsPerSecond: smartBitrate }
-      const rec = new MediaRecorder(combined, recOptions)
-      const outChunks = []
-      rec.ondataavailable = e => { if (e.data.size) outChunks.push(e.data) }
-      const stopped = new Promise(r => rec.onstop = r)
-      rec.start(250)
-      for (let i = 0; i < clips.length; i++) {
-        const c = clips[i]
-        const clipLen = c.end - c.start
-        if (i > 0) {
-          const gapSec = c.start - clips[i-1].end
-          setStatus(`Statement ${i} finished. Fast-forwarding ${Math.round(gapSec)}s to next statement ${i+1}/${clips.length} at 8x...`)
-          try { if (rec.state === 'recording') rec.pause() } catch {}
-          video.playbackRate = 8
-          if (video.paused) { try { await video.play() } catch {} }
-          await new Promise(r => { const check = () => { if (video.currentTime >= c.start - 0.2 || video.ended) { r() } else setTimeout(check, 100) }; check() })
-          video.playbackRate = 1
-          await new Promise(r => setTimeout(r, 300))
-          if (video.currentTime < c.start) { await new Promise(r => { const check = () => { if (video.currentTime >= c.start) { r() } else setTimeout(check, 100) }; check() }) }
-          try { if (rec.state === 'paused') rec.resume() } catch {}
-          await new Promise(r => setTimeout(r, 200))
-          setStatus(`Recording statement ${i+1}/${clips.length} (${Math.round(c.start)}s) - will finish before next starts...`)
-        } else { setStatus(`Recording statement ${i+1}/${clips.length} (${Math.round(c.start)}s) - will finish before next starts...`) }
-        await new Promise(r => {
-          const startedAt = Date.now()
-          const maxWait = (clipLen + 10) * 1000
-          const check = () => { if (video.currentTime >= c.end || video.ended) { r() } else if (Date.now() - startedAt > maxWait) { r() } else setTimeout(check, 200) }
-          check()
-        })
+        result = await recordWithVideoElement(clips, fileCopy, totalHighlightSec, onStatus)
+      } catch (e) {
+        if (e.message === 'NO_SUPPORTED_SOURCES' || e.message === 'NO_VIDEO_TRACK' || e.message === 'PLAY_BLOCKED') {
+          setStatus('Normal player cannot play this file (HEVC) — switching to hardware decoder, still on mobile data, no WiFi needed...')
+          result = await recordWithWebCodecs(clips, fileCopy, totalHighlightSec, onStatus)
+        } else {
+          throw e
+        }
       }
-      try { if (rec.state !== 'inactive') rec.stop() } catch {}
-      await stopped
-      try { cancelAnimationFrame(rafId); video.pause(); video.remove(); canvas.remove() } catch {}
-      try { URL.revokeObjectURL(blobUrl) } catch {}
-      let blob = new Blob(outChunks, { type: isMp4 ? 'video/mp4' : 'video/webm' })
-      outChunks.length = 0
-      if (isMp4) { setStatus('Fixing timer instantly (patching ALL duration boxes, 2s)...'); blob = await patchMp4DurationFast(blob, totalHighlightSec) }
-      const url = URL.createObjectURL(blob)
-      setHighlightBlob(blob); setHighlightUrl(url); setHighlightIsMp4(isMp4)
-      setStatus(`Done! ONE highlight file - ${clips.length} complete statements, total ${Math.round(totalHighlightSec)}s, ${cw}x${ch}, timer fixed. Tap Download below.`)
+      const url = URL.createObjectURL(result.blob)
+      setHighlightBlob(result.blob); setHighlightUrl(url); setHighlightIsMp4(result.isMp4)
+      setStatus(`Done! ONE highlight file - ${clips.length} complete statements, total ${Math.round(totalHighlightSec)}s, ${result.cw}x${result.ch}, timer fixed. Tap Download below.`)
     } catch (e) { setStatus('Highlight ERROR: ' + (e?.message || String(e))); console.error(e) }
   }
 
@@ -660,7 +774,7 @@ export default function Home() {
     <div style={{ maxWidth:500, margin:'40px auto', padding:20, fontFamily:'sans-serif' }}>
       <h1>VideoHighlighter 🎬</h1>
       <p>Works in any browser - Chrome, Firefox, Safari, Samsung Internet, Opera, Brave, Edge. No specific browser needed.</p>
-      <p style={{ fontSize:13, color:'#555' }}>5 mins highlight per 20 mins video, complete statements only. Record via canvas - universal. Speed up final file yourself after.</p>
+      <p style={{ fontSize:13, color:'#555' }}>5 mins highlight per 20 mins video, complete statements only. Works on WiFi or mobile data. No big download.</p>
       <input type="file" accept="video/*" onChange={handleFileSelect} />
       {file && <p style={{fontSize:14}}>Selected: {file.name} - {formatSize(file.size)}</p>}
       <br/>
@@ -686,7 +800,7 @@ export default function Home() {
           <video src={highlightUrl} controls style={{width:'100%', borderRadius:10}} />
           <br/>
           <button onClick={downloadHighlight} style={{display:'inline-block', marginTop:10, padding:'12px 20px', background:'black', color:'white', borderRadius:8, border:'none', cursor:'pointer'}}>{highlightIsMp4 ? 'Download Highlight MP4 ⬇️' : 'Download Highlight WebM ⬇️'}</button>
-          <p style={{fontSize:12, color:'#555'}}>Works in any browser. Complete statements, timer fixed instantly. Speed up in your editor if you want it shorter.</p>
+          <p style={{fontSize:12, color:'#555'}}>Works in any browser. Complete statements, timer fixed instantly. Works on WiFi or mobile data.</p>
         </div>
       )}
     </div>
