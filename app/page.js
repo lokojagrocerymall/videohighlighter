@@ -36,7 +36,6 @@ export default function Home() {
   async function generateHighlight() { const workingFile = getWorkingFile(); if (!workingFile) return alert('Choose a video first'); try { setHighlightUrl(null); setHighlightBlob(null); setHighlightIsMp4(false); setReadyClips(null); setNeedLowMemoryTap(false); const fileCopy = workingFile; const tmpVideo = document.createElement('video'); tmpVideo.preload = 'metadata'; tmpVideo.src = URL.createObjectURL(fileCopy); const duration = await new Promise((res) => { let done = false; tmpVideo.onloadedmetadata = () => { if (!done) { done = true; res(tmpVideo.duration || 60) } }; setTimeout(() => { if (!done) { done = true; res(tmpVideo.duration || 60) } }, 8000) }); try { URL.revokeObjectURL(tmpVideo.src) } catch {}; const totalMins = Math.round(duration / 60); ref.current.duration = duration; ref.current.totalMins = totalMins; if (duration > 900 || (fileCopy && fileCopy.size > 50 * 1024 * 1024)) { setNeedLowMemoryTap(true); setStatus(`Long video detected (${totalMins} mins, ${formatSize(fileCopy.size)}). Auto-split into 5-min parts - no full decode, browser won't close. Tap ORANGE "Start Low-Memory" below.`); return } setStatus(`Step 1/3: Decoding audio FAST (${totalMins} mins)... Target: ${targetHighlightSeconds(duration)}s (5 mins per 20 mins, complete statements).`); const arrayBuf = await fileCopy.arrayBuffer(); const audioCtx = new (window.AudioContext || window.webkitAudioContext)(); let audioBuffer = null; try { audioBuffer = await audioCtx.decodeAudioData(arrayBuf) } catch (decodeErr) { try { audioCtx.close() } catch {}; setNeedLowMemoryTap(true); setStatus(`Decode too big for phone memory (${totalMins} mins). Tap ORANGE "Start Low-Memory" below.`); return } const dur = audioBuffer.duration || duration; setStatus(`Decoded ${totalMins} mins! Step 2/3: Transcribing (3 at a time)...`); const totalChunks = Math.ceil(dur / 30); const results = new Array(totalChunks).fill(''); let skipped = 0; let done = 0; const CONCURRENCY = 3; for (let batchStart = 0; batchStart < totalChunks; batchStart += CONCURRENCY) { const batch = []; for (let k = 0; k < CONCURRENCY && batchStart + k < totalChunks; k++) { const idx = batchStart + k; const start = idx * 30; batch.push((async () => { let text = ''; let ok = false; for (let attempt = 0; attempt < 2 && !ok; attempt++) { try { text = await transcribeOneChunk(audioBuffer, start, dur); ok = true } catch (e) { if (attempt === 1) { skipped++ } else { await new Promise(r => setTimeout(r, 800)) } } } const energy = energyLabel(audioBuffer, start, Math.min(start + 30, dur)); results[idx] = ok ? `\n[${start}s-${start+30}s] ENERGY:${energy} ${text}` : ''; done++; setStatus(`Transcribing ${done}/${totalChunks} (${Math.round((done/totalChunks)*100)}% - 3 at a time)...`); setTranscriptPreview(results.slice(0, idx + 1).join('').slice(-400)) })()) } await Promise.all(batch) } try { audioCtx.close() } catch {}; const transcript = results.join(''); if (!transcript.trim()) throw new Error('No audio could be transcribed'); const clips = await pickClips(transcript, duration); ref.current.skipped = skipped; setReadyClips(clips); const totalSec = clips.reduce((s, c) => s + (c.end - c.start), 0); setStatus(`AI picked ${clips.length} clips, total ${totalSec}s (target ${targetHighlightSeconds(duration)}s, complete statements). Now TAP green Record below.`) } catch (e) { setStatus('Highlight ERROR: ' + (e?.message || String(e))); console.error(e) } }
   async function startLowMemoryTranscribe() { const fileCopy = getWorkingFile(); const duration = ref.current.duration; if (!fileCopy || !duration) return alert('Tap Generate Highlight first'); try { setNeedLowMemoryTap(false); setStatus('Low-memory mode starting from your tap - video should now MOVE...'); const fb = await transcribeViaVideo(fileCopy, duration, (s) => setStatus(s)); if (!fb.transcript.trim()) throw new Error('No audio could be transcribed'); const clips = await pickClips(fb.transcript, duration); ref.current.skipped = fb.skipped; setReadyClips(clips); const totalSec = clips.reduce((s, c) => s + (c.end - c.start), 0); setStatus(`AI picked ${clips.length} clips, total ${totalSec}s (target ${targetHighlightSeconds(duration)}s, low-memory mode). Now TAP green Record below.`) } catch (e) { setStatus('Highlight ERROR: ' + (e?.message || String(e))); console.error(e) } }
     async function loadMp4Box() { if (window.MP4Box) return window.MP4Box; await new Promise((res, rej) => { const s = document.createElement('script'); s.src = 'https://cdn.jsdelivr.net/npm/mp4box@0.5.2/dist/mp4box.all.min.js'; s.onload = res; s.onerror = rej; document.head.appendChild(s) }); return window.MP4Box }
-  // FIX: muxer as <script> UMD, not dynamic import() - this was the "Failed to fetch" error
   async function loadMuxer() {
     if (window.Mp4Muxer) return window.Mp4Muxer
     const urls = ['https://cdn.jsdelivr.net/npm/mp4-muxer@5.2.1/build/mp4-muxer.min.js', 'https://unpkg.com/mp4-muxer@5.2.1/build/mp4-muxer.min.js']
@@ -65,10 +64,8 @@ export default function Home() {
       src.start(); await new Promise(r => setTimeout(r, 1000)); try { src.stop() } catch {}
       vSamplesAll.sort((a, b) => a.cts - b.cts); aSamplesAll.sort((a, b) => a.cts - b.cts)
       const vTs = vTrack.timescale || src.timescale || 1000; const aTs = aTrack ? (aTrack.timescale || src.timescale || 1000) : 1000
-      // FIX for long videos: only keep samples inside clips (+ keyframe before each clip). Don't decode 1 hour.
       const inAnyClip = (tSec) => clips.some(c => tSec >= c.start - 0.5 && tSec < c.end + 0.5)
       let vSamples = vSamplesAll.filter(s => inAnyClip(s.cts / vTs))
-      // Add keyframe before each clip so decoder can start
       for (const c of clips) {
         const before = [...vSamplesAll].reverse().find(s => s.cts / vTs < c.start && s.is_sync)
         if (before && !vSamples.includes(before)) vSamples.push(before)
@@ -78,15 +75,13 @@ export default function Home() {
       const vw0 = vTrack.video.width || 720; const vh0 = vTrack.video.height || 1280; let cw = vw0, ch = vh0
       if (Math.max(cw, ch) > 720) { const scale = 720 / Math.max(cw, ch); cw = Math.round(cw * scale / 2) * 2; ch = Math.round(ch * scale / 2) * 2 }
       const target2 = new ArrayBufferTarget()
-      // Get audio sampleRate / channels from track if available
       const aSampleRate = (aTrack && aTrack.audio && aTrack.audio.sample_rate) || 48000
       const aChannels = 1
-      const mux = new Muxer({ target: target2, video: { codec: 'V', width: cw, height: ch, frameRate: 24 }, audio: { codec: 'A', sampleRate: aSampleRate, numberOfChannels: aChannels }, fastStart: 'in-memory', firstTimestampBehavior: 'offset' })
+      const mux = new Muxer({ target: target2, video: { codec: 'avc', width: cw, height: ch, frameRate: 24 }, audio: { codec: 'aac', sampleRate: aSampleRate, numberOfChannels: aChannels }, fastStart: 'in-memory', firstTimestampBehavior: 'offset' })
       const vEncoder = new VideoEncoder({ output: (chunk, meta) => mux.addVideoChunk(chunk, meta), error: (e) => console.warn('VEnc', e) })
       vEncoder.configure({ codec: 'avc1.640028', width: cw, height: ch, bitrate: 150000, framerate: 24, latencyMode: 'quality' })
       const aEncoder = new AudioEncoder({ output: (chunk, meta) => mux.addAudioChunk(chunk, meta), error: (e) => console.warn('AEnc', e) })
       aEncoder.configure({ codec: 'mp4a.40.2', sampleRate: aSampleRate, numberOfChannels: aChannels, bitrate: 96000 })
-      // Decode video frames for clips only
       const frames = []
       const vDecoder = new VideoDecoder({ output: (f) => frames.push(f), error: (e) => console.warn('VDec', e) })
       const vEntry = (() => { try { const trak = src.getTrackById(vTrack.id); return trak.mdia.minf.stbl.stsd.entries[0] } catch { return null } })()
@@ -97,7 +92,6 @@ export default function Home() {
       for (const s of vSamples) { vDecoder.decode(new EncodedVideoChunk({ type: s.is_sync ? 'key' : 'delta', timestamp: (s.cts / vTs) * 1000000, duration: (s.duration / vTs) * 1000000, data: s.data })) }
       await vDecoder.flush(); frames.sort((a, b) => a.timestamp - b.timestamp)
       if (!frames.length) throw new Error('NO_FRAMES_DECODED')
-      // Decode audio for clips only with AudioDecoder - no full file decode, works for 1 hour
       const audioFrames = []
       if (aTrack && aSamples.length) {
         const aEntry = (() => { try { const trak = src.getTrackById(aTrack.id); return trak.mdia.minf.stbl.stsd.entries[0] } catch { return null } })()
@@ -112,13 +106,10 @@ export default function Home() {
           audioFrames.sort((a, b) => a.timestamp - b.timestamp)
         }
       }
-      // If AudioDecoder gave nothing (rare codec), fall back to AudioContext decode of only clip audio via slicing - still small because we only need clips
-      // For now, if no audioFrames, we will encode silence-free path by skipping audio (video still works) - but try AudioContext on whole file only if file < 50MB
       if (!audioFrames.length && fileCopy.size <= 50 * 1024 * 1024) {
         try {
           const actx = new (window.AudioContext || window.webkitAudioContext)(); const ab = await actx.decodeAudioData(arrayBuf.slice(0)); try { actx.close() } catch {}
           const sr2 = ab.sampleRate; const ch0 = ab.getChannelData(0); const ch1 = ab.numberOfChannels > 1 ? ab.getChannelData(1) : ch0
-          // Convert to AudioData-like objects stored as {timestamp, data Float32}
           for (const c of clips) {
             const ss = Math.floor(c.start * sr2); const ee = Math.min(Math.floor(c.end * sr2), ab.length)
             for (let off = ss; off < ee; off += 1024) {
@@ -132,10 +123,8 @@ export default function Home() {
       for (let ci = 0; ci < clips.length; ci++) {
         const c = clips[ci]; const clipDur = c.end - c.start
         setStatus(`Encoding clip ${ci+1}/${clips.length} (${Math.round(c.start)}s)... 150kbps, sync-locked.`)
-        // Audio: shift timestamps to outTimeUs master clock - this fixes sync
         const clipAudio = audioFrames.filter(f => {
           const tSec = f.timestamp / 1000000
-          // For fallback frames, timestamp is relative to clip, handle separately
           if (f._fallback) return f._clipStart === c.start
           return tSec >= c.start - 0.05 && tSec < c.end
         })
@@ -144,7 +133,6 @@ export default function Home() {
             const audioData = new AudioData({ format: 'f32-planar', sampleRate: af._sr, numberOfFrames: af._n, numberOfChannels: 1, timestamp: outTimeUs + Math.floor((af.timestamp / 1000000) * 1), data: af._data.buffer, allocationSize: af._n * 4 })
             aEncoder.encode(audioData); audioData.close()
           } else {
-            // Re-encode decoded AudioData with new timestamp. AudioData is transferable - clone via allocation
             try {
               const n = af.numberOfFrames; const tmp = new Float32Array(n); af.copyTo(tmp, { planeIndex: 0 })
               const audioData = new AudioData({ format: 'f32-planar', sampleRate: af.sampleRate, numberOfFrames: n, numberOfChannels: 1, timestamp: outTimeUs + Math.floor(((af.timestamp / 1000000) - c.start) * 1000000), data: tmp.buffer, allocationSize: n * 4 })
