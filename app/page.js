@@ -64,14 +64,8 @@ export default function Home() {
       src.start(); await new Promise(r => setTimeout(r, 1000)); try { src.stop() } catch {}
       vSamplesAll.sort((a, b) => a.cts - b.cts); aSamplesAll.sort((a, b) => a.cts - b.cts)
       const vTs = vTrack.timescale || src.timescale || 1000; const aTs = aTrack ? (aTrack.timescale || src.timescale || 1000) : 1000
-      const inAnyClip = (tSec) => clips.some(c => tSec >= c.start - 0.5 && tSec < c.end + 0.5)
-      let vSamples = vSamplesAll.filter(s => inAnyClip(s.cts / vTs))
-      for (const c of clips) {
-        const before = [...vSamplesAll].reverse().find(s => s.cts / vTs < c.start && s.is_sync)
-        if (before && !vSamples.includes(before)) vSamples.push(before)
-      }
-      vSamples.sort((a, b) => a.cts - b.cts)
-      const aSamples = aSamplesAll.filter(s => inAnyClip(s.cts / aTs))
+      const vSamples = vSamplesAll
+      const aSamples = aSamplesAll
       const vw0 = vTrack.video.width || 720; const vh0 = vTrack.video.height || 1280; let cw = vw0, ch = vh0
       if (Math.max(cw, ch) > 720) { const scale = 720 / Math.max(cw, ch); cw = Math.round(cw * scale / 2) * 2; ch = Math.round(ch * scale / 2) * 2 }
       const target2 = new ArrayBufferTarget()
@@ -83,7 +77,8 @@ export default function Home() {
       const aEncoder = new AudioEncoder({ output: (chunk, meta) => mux.addAudioChunk(chunk, meta), error: (e) => console.warn('AEnc', e) })
       aEncoder.configure({ codec: 'mp4a.40.2', sampleRate: aSampleRate, numberOfChannels: aChannels, bitrate: 96000 })
       const frames = []
-      const vDecoder = new VideoDecoder({ output: (f) => frames.push(f), error: (e) => console.warn('VDec', e) })
+      const inAnyClip2 = (tSec) => clips.some(c => tSec >= c.start - 0.05 && tSec < c.end)
+      const vDecoder = new VideoDecoder({ output: (f) => { if (inAnyClip2(f.timestamp / 1000000)) frames.push(f); else { try { f.close() } catch {} } }, error: (e) => console.warn('VDec', e) })
       const vEntry = (() => { try { const trak = src.getTrackById(vTrack.id); return trak.mdia.minf.stbl.stsd.entries[0] } catch { return null } })()
       let vDesc = null; if (vEntry) { const box = vEntry.avcC || vEntry.hvcC || vEntry.vpcC || vEntry.av1C; if (box && box.data) vDesc = new Uint8Array(box.data) }
       const vConfig = { codec: vTrack.codec || 'avc1.640028', codedWidth: vw0, codedHeight: vh0, description: vDesc || undefined }
@@ -99,7 +94,7 @@ export default function Home() {
         const aConfig = { codec: aTrack.codec || 'mp4a.40.2', sampleRate: aSampleRate, numberOfChannels: aChannels, description: aDesc || undefined }
         const aSup = await AudioDecoder.isConfigSupported(aConfig).catch(() => ({ supported: false }))
         if (aSup.supported) {
-          const aDecoder = new AudioDecoder({ output: (f) => audioFrames.push(f), error: (e) => console.warn('ADec', e) })
+          const aDecoder = new AudioDecoder({ output: (f) => { if (inAnyClip2(f.timestamp / 1000000)) audioFrames.push(f); else { try { f.close() } catch {} } }, error: (e) => console.warn('ADec', e) })
           aDecoder.configure(aConfig)
           for (const s of aSamples) { aDecoder.decode(new EncodedAudioChunk({ type: s.is_sync ? 'key' : 'delta', timestamp: (s.cts / aTs) * 1000000, duration: (s.duration / aTs) * 1000000, data: s.data })) }
           await aDecoder.flush()
