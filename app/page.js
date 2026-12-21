@@ -14,7 +14,7 @@ export default function Home() {
   const [needLowMemoryTap, setNeedLowMemoryTap] = useState(false)
   const ref = useRef({ paused: false, uploadedParts: [], uploadId: '', key: '', nextPart: 0, fileCopy: null, fileName: '', duration: 0, totalMins: 0, skipped: 0 })
   function formatSize(b) { if (b >= 1024**3) return (b/1024**3).toFixed(2)+' GB'; return (b/1024/1024).toFixed(1)+' MB' }
-  function getRecorderMime() { const candidates = ['video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus','video/webm','video/webm;codecs=h264,opus','video/mp4;codecs=avc1.42E01E,mp4a.40.2','video/mp4;codecs=avc1,mp4a','video/mp4']; for (const m of candidates) { try { if (window.MediaRecorder && MediaRecorder.isTypeSupported(m)) return m } catch {} } return '' }
+  function getRecorderMime() { const candidates = ['video/mp4;codecs=avc1.42E01E,mp4a.40.2','video/mp4;codecs=avc1,mp4a','video/mp4','video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus','video/webm','video/webm;codecs=h264,opus']; for (const m of candidates) { try { if (window.MediaRecorder && MediaRecorder.isTypeSupported(m)) return m } catch {} } return '' }
   function targetHighlightSeconds(duration) { return Math.min(600, Math.max(120, Math.round(duration * 0.25))) }
   function cleanTranscriptText(text) { if (!text) return ''; const words = text.trim().split(/\s+/).filter(Boolean); if (words.length < 5) return text; const counts = {}; for (const w of words) { const k = w.toLowerCase().replace(/[^a-z0-9\u0900-\u097F]/g,''); counts[k] = (counts[k] || 0) + 1 } const maxCount = Math.max(...Object.values(counts)); const uniqueRatio = Object.keys(counts).length / words.length; if (maxCount / words.length > 0.4 || uniqueRatio < 0.2) return '[singing / music / shouting - no clear words, high energy]'; return text }
   function energyLabel(audioBuffer, startSec, endSec) { try { const sr = audioBuffer.sampleRate; const ch = audioBuffer.getChannelData(0); const s0 = Math.floor(startSec * sr); const s1 = Math.min(Math.floor(endSec * sr), ch.length); let sum = 0, n = 0; const step = Math.max(1, Math.floor((s1 - s0) / 2000)); for (let i = s0; i < s1; i += step) { sum += ch[i] * ch[i]; n++ } const rms = Math.sqrt(sum / Math.max(1, n)); if (rms > 0.12) return 'HIGH'; if (rms > 0.05) return 'MED'; return 'LOW' } catch { return 'MED' } }
@@ -89,7 +89,8 @@ export default function Home() {
       await stopped
       try { video.remove() } catch {}
       const isMp4 = mime.includes('mp4')
-      const blob = new Blob(chunks, { type: isMp4 ? 'video/mp4' : 'video/webm' })
+      let blob = new Blob(chunks, { type: isMp4 ? 'video/mp4' : 'video/webm' })
+      if (isMp4) blob = await patchMp4DurationFast(blob, totalSec)
       const url = URL.createObjectURL(blob)
       setHighlightBlob(blob); setHighlightUrl(url); setHighlightIsMp4(isMp4)
       setStatus(`Done! ONE highlight - ${clips.length} clips, ${Math.round(totalSec)}s, ${(blob.size/1024/1024).toFixed(1)} MB. Tap Download.`)
