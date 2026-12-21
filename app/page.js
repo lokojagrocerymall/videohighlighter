@@ -80,7 +80,7 @@ export default function Home() {
       const inAnyClip2 = (tSec) => clips.some(c => tSec >= c.start - 0.05 && tSec < c.end)
       const vDecoder = new VideoDecoder({ output: (f) => { if (inAnyClip2(f.timestamp / 1000000)) frames.push(f); else { try { f.close() } catch {} } }, error: (e) => console.warn('VDec', e) })
       const vEntry = (() => { try { const trak = src.getTrackById(vTrack.id); return trak.mdia.minf.stbl.stsd.entries[0] } catch { return null } })()
-      let vDesc = null; if (vEntry) { const box = vEntry.avcC || vEntry.hvcC || vEntry.vpcC || vEntry.av1C; if (box && box.data) vDesc = new Uint8Array(box.data) }
+      let vDesc = null; try { const box = vEntry ? (vEntry.avcC || vEntry.hvcC || vEntry.vpcC || vEntry.av1C) : null; if (box && box.data && box.data.byteLength > 0) { vDesc = new Uint8Array(box.data) } else if (box && box.SPS && box.SPS.length) { const getNalu = (x) => x && x.nalu ? new Uint8Array(x.nalu) : new Uint8Array(x); const spsList = box.SPS.map(getNalu); const ppsList = (box.PPS || []).map(getNalu); const profile = box.AVCProfileIndication ?? spsList[0][1]; const compat = box.profile_compatibility ?? spsList[0][2]; const level = box.AVCLevelIndication ?? spsList[0][3]; let len = 7; for (const s of spsList) len += 2 + s.length; for (const p of ppsList) len += 2 + p.length; const out = new Uint8Array(len); let o = 0; out[o++] = 1; out[o++] = profile; out[o++] = compat; out[o++] = level; out[o++] = 0xFF; out[o++] = 0xE0 | spsList.length; for (const s of spsList) { out[o++] = (s.length >> 8) & 255; out[o++] = s.length & 255; out.set(s, o); o += s.length } out[o++] = ppsList.length; for (const p of ppsList) { out[o++] = (p.length >> 8) & 255; out[o++] = p.length & 255; out.set(p, o); o += p.length } vDesc = out } } catch {}
       const vConfig = { codec: vTrack.codec || 'avc1.640028', codedWidth: vw0, codedHeight: vh0, description: vDesc || undefined }
       const vSup = await VideoDecoder.isConfigSupported(vConfig).catch(() => ({ supported: false })); if (!vSup.supported) vConfig.codec = 'hev1.1.6.L120.90'
       vDecoder.configure(vConfig)
@@ -90,7 +90,7 @@ export default function Home() {
       const audioFrames = []
       if (aTrack && aSamples.length) {
         const aEntry = (() => { try { const trak = src.getTrackById(aTrack.id); return trak.mdia.minf.stbl.stsd.entries[0] } catch { return null } })()
-        let aDesc = null; if (aEntry) { const box = aEntry.esds; if (box && box.data) aDesc = new Uint8Array(box.data) }
+        let aDesc = null; try { const box = aEntry ? aEntry.esds : null; if (box && box.data && box.data.byteLength > 0) aDesc = new Uint8Array(box.data); else { const srMap = { 96000:0, 88200:1, 64000:2, 48000:3, 44100:4, 32000:5, 24000:6, 22050:7, 16000:8, 12000:9, 11025:10, 8000:11, 7350:12 }; const idx = srMap[aSampleRate] ?? 4; const v = (2 << 11) | (idx << 7) | (aChannels << 3); aDesc = new Uint8Array([(v >> 8) & 255, v & 255]) } } catch {}
         const aConfig = { codec: aTrack.codec || 'mp4a.40.2', sampleRate: aSampleRate, numberOfChannels: aChannels, description: aDesc || undefined }
         const aSup = await AudioDecoder.isConfigSupported(aConfig).catch(() => ({ supported: false }))
         if (aSup.supported) {
