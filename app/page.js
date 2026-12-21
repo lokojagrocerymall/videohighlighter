@@ -84,7 +84,7 @@ export default function Home() {
       const vConfig = { codec: vTrack.codec || 'avc1.640028', codedWidth: vw0, codedHeight: vh0, description: vDesc || undefined }
       const vSup = await VideoDecoder.isConfigSupported(vConfig).catch(() => ({ supported: false })); if (!vSup.supported) vConfig.codec = 'hev1.1.6.L120.90'
       vDecoder.configure(vConfig)
-      for (const s of vSamples) { vDecoder.decode(new EncodedVideoChunk({ type: s.is_sync ? 'key' : 'delta', timestamp: (s.cts / vTs) * 1000000, duration: (s.duration / vTs) * 1000000, data: s.data })) }
+      for (let si = 0; si < vSamples.length; si++) { const s = vSamples[si]; while (vDecoder.decodeQueueSize > 8) { await new Promise(r => setTimeout(r, 10)) } try { vDecoder.decode(new EncodedVideoChunk({ type: s.is_sync ? 'key' : 'delta', timestamp: (s.cts / vTs) * 1000000, duration: (s.duration / vTs) * 1000000, data: s.data })) } catch {} if (si % 500 === 0) setStatus(`Decoding video... ${si}/${vSamples.length} frames`) }
       await vDecoder.flush(); frames.sort((a, b) => a.timestamp - b.timestamp)
       if (!frames.length) throw new Error('NO_FRAMES_DECODED')
       const audioFrames = []
@@ -96,7 +96,7 @@ export default function Home() {
         if (aSup.supported) {
           const aDecoder = new AudioDecoder({ output: (f) => { if (inAnyClip2(f.timestamp / 1000000)) audioFrames.push(f); else { try { f.close() } catch {} } }, error: (e) => console.warn('ADec', e) })
           aDecoder.configure(aConfig)
-          for (const s of aSamples) { aDecoder.decode(new EncodedAudioChunk({ type: s.is_sync ? 'key' : 'delta', timestamp: (s.cts / aTs) * 1000000, duration: (s.duration / aTs) * 1000000, data: s.data })) }
+          for (let si = 0; si < aSamples.length; si++) { const s = aSamples[si]; while (aDecoder.decodeQueueSize > 8) { await new Promise(r => setTimeout(r, 10)) } try { aDecoder.decode(new EncodedAudioChunk({ type: s.is_sync ? 'key' : 'delta', timestamp: (s.cts / aTs) * 1000000, duration: (s.duration / aTs) * 1000000, data: s.data })) } catch {} }
           await aDecoder.flush()
           audioFrames.sort((a, b) => a.timestamp - b.timestamp)
         }
