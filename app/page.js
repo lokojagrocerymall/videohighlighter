@@ -59,12 +59,12 @@ export default function Home() {
       await new Promise((res) => { video.onloadedmetadata = res; setTimeout(res, 8000) })
       const canvas = document.createElement('canvas')
       const vw = video.videoWidth || 720; const vh = video.videoHeight || 1280
-      if (Math.max(vw, vh) > 720) { const sc = 720 / Math.max(vw, vh); canvas.width = Math.round(vw * sc / 2) * 2; canvas.height = Math.round(vh * sc / 2) * 2 } else { canvas.width = vw; canvas.height = vh }
+      if (Math.max(vw, vh) > 480) { const sc = 480 / Math.max(vw, vh); canvas.width = Math.round(vw * sc / 2) * 2; canvas.height = Math.round(vh * sc / 2) * 2 } else { canvas.width = vw; canvas.height = vh }
       const ctx = canvas.getContext('2d')
-      const stream = canvas.captureStream(24)
+      const stream = canvas.captureStream(15)
       try { const vs = video.captureStream ? video.captureStream() : video.mozCaptureStream(); if (vs && vs.getAudioTracks().length) { for (const t of vs.getAudioTracks()) stream.addTrack(t) } } catch {}
       const mime = getRecorderMime()
-      const rec = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: 150000 } : { videoBitsPerSecond: 150000 })
+      const rec = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: 80000, audioBitsPerSecond: 32000 } : { videoBitsPerSecond: 80000, audioBitsPerSecond: 32000 })
       const chunks = []
       rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data) }
       const stopped = new Promise(r => rec.onstop = r)
