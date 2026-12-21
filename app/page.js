@@ -84,8 +84,8 @@ export default function Home() {
       const vConfig = { codec: vTrack.codec || 'avc1.640028', codedWidth: vw0, codedHeight: vh0, description: vDesc || undefined }
       const vSup = await VideoDecoder.isConfigSupported(vConfig).catch(() => ({ supported: false })); if (!vSup.supported) vConfig.codec = 'hev1.1.6.L120.90'
       vDecoder.configure(vConfig)
-      for (let si = 0; si < vSamples.length; si++) { const s = vSamples[si]; while (vDecoder.decodeQueueSize > 8) { await new Promise(r => setTimeout(r, 10)) } try { vDecoder.decode(new EncodedVideoChunk({ type: s.is_sync ? 'key' : 'delta', timestamp: (s.cts / vTs) * 1000000, duration: (s.duration / vTs) * 1000000, data: s.data })) } catch {} if (si % 500 === 0) setStatus(`Decoding video... ${si}/${vSamples.length} frames`) }
-      await vDecoder.flush(); frames.sort((a, b) => a.timestamp - b.timestamp)
+      for (let ci2 = 0; ci2 < clips.length; ci2++) { const cc = clips[ci2]; setStatus(`Decoding clip ${ci2+1}/${clips.length} (${Math.round(cc.start)}s)...`); let kfIdx = 0; for (let i = 0; i < vSamples.length; i++) { if (vSamples[i].cts / vTs <= cc.start && vSamples[i].is_sync) kfIdx = i; if (vSamples[i].cts / vTs > cc.start) break } for (let si = kfIdx; si < vSamples.length; si++) { const s = vSamples[si]; const tSec = s.cts / vTs; if (tSec >= cc.end) break; while (vDecoder.decodeQueueSize > 8) { await new Promise(r => setTimeout(r, 10)) } try { vDecoder.decode(new EncodedVideoChunk({ type: s.is_sync ? 'key' : 'delta', timestamp: (s.cts / vTs) * 1000000, duration: (s.duration / vTs) * 1000000, data: s.data })) } catch {} } await vDecoder.flush() }
+      frames.sort((a, b) => a.timestamp - b.timestamp)
       if (!frames.length) throw new Error('NO_FRAMES_DECODED')
       const audioFrames = []
       if (aTrack && aSamples.length) {
