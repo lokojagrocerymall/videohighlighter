@@ -69,7 +69,7 @@ export default function Home() {
           try {
             audioCtx2 = new (window.AudioContext || window.webkitAudioContext)()
             const src = audioCtx2.createMediaStreamSource(new MediaStream([vs.getAudioTracks()[0]]))
-            const delayNode = audioCtx2.createDelay(1.0); delayNode.delayTime.value = 0.25
+            const delayNode = audioCtx2.createDelay(1.0); delayNode.delayTime.value = 0.10
             const dest = audioCtx2.createMediaStreamDestination()
             src.connect(delayNode); delayNode.connect(dest)
             for (const t of dest.stream.getAudioTracks()) stream.addTrack(t)
