@@ -21,8 +21,8 @@ export default function Home() {
   function expandClipsToTarget(clips, duration) { if (!clips.length) return clips; let sorted = [...clips].sort((a, b) => a.start - b.start); sorted = sorted.map((c, idx) => { let start = Math.max(0, Math.floor(c.start)); let end = Math.min(duration, Math.floor(c.end)); if (end - start < 15) end = Math.min(duration, start + 20); if (idx > 0 && start < sorted[idx-1].end + 2) start = sorted[idx-1].end + 2; if (start >= end) { start = Math.max(0, end - 20) } return { start, end } }); const target = targetHighlightSeconds(duration); let total = sorted.reduce((s, c) => s + (c.end - c.start), 0); if (total < target) { const needed = target - total; const addCount = Math.ceil(needed / 40); for (let k = 0; k < addCount; k++) { const pos = Math.floor(duration * (k + 1) / (addCount + 1)); const nc = { start: pos, end: Math.min(duration, pos + 40) }; const overlaps = sorted.some(c => !(nc.end < c.start - 5 || nc.start > c.end + 5)); if (!overlaps) sorted.push(nc) } sorted.sort((a, b) => a.start - b.start) } return sorted }
   function localFallbackClips(duration) { const target = targetHighlightSeconds(duration); const num = Math.max(3, Math.round(target / 40)); const clips = []; for (let k = 0; k < num; k++) { const start = Math.floor(duration * (k + 0.5) / num); clips.push({ start, end: Math.min(duration, start + 40) }) } return clips }
   function parseCaptionSegments(transcript) { const segs = []; if (!transcript) return segs; const re = /\[(\d+)s-(\d+)s\]\s*(?:ENERGY:\w+\s*)?([^\n\[]+)/g; let m; while ((m = re.exec(transcript)) !== null) { const text = (m[3] || '').trim(); if (text && !text.startsWith('[singing')) segs.push({ start: parseInt(m[1]), end: parseInt(m[2]), text }) } return segs }
-  function getCaptionForTime(t) { const segs = ref.current.captionSegments || []; for (const s of segs) { if (t >= s.start && t < s.end) return s.text } return '' }
-  function drawCaption(ctx, canvas, text) { if (!text) return; try { const maxWidth = canvas.width - 24; const fontSize = Math.max(18, Math.round(canvas.width * 0.055)); ctx.font = `bold ${fontSize}px sans-serif`; const words = text.split(/\s+/); const lines = []; let line = ''; for (const w of words) { const test = line ? line + ' ' + w : w; if (ctx.measureText(test).width > maxWidth && line) { lines.push(line); line = w } else line = test } if (line) lines.push(line); const showLines = lines.slice(0, 3); const lineH = fontSize + 6; const barH = showLines.length * lineH + 16; const y0 = canvas.height - barH; ctx.fillStyle = 'rgba(0,0,0,0.65)'; ctx.fillRect(0, y0, canvas.width, barH); ctx.fillStyle = 'white'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; showLines.forEach((ln, i) => { ctx.fillText(ln, canvas.width / 2, y0 + 10 + lineH / 2 + i * lineH) }) } catch {} }
+  function getClipPhrases(clip) { const segs = ref.current.captionSegments || []; let full = ''; for (const s of segs) { if (s.end > clip.start && s.start < clip.end) full += ' ' + s.text } const words = full.trim().split(/\s+/).filter(Boolean); const phrases = []; for (let i = 0; i < words.length; i += 7) phrases.push(words.slice(i, i + 7).join(' ')); return phrases }
+  function drawFlowingCaption(ctx, canvas, phrases, elapsedSec) { if (!phrases.length) return; try { const PHRASE_SEC = 3; const idx = Math.min(phrases.length - 1, Math.floor(elapsedSec / PHRASE_SEC)); const phrase = phrases[idx] || ''; const inPhrase = elapsedSec - idx * PHRASE_SEC; const reveal = Math.min(1, inPhrase / 1.8); const chars = Math.max(1, Math.floor(phrase.length * reveal)); const text = phrase.slice(0, chars); const maxWidth = canvas.width - 24; const fontSize = Math.max(20, Math.round(canvas.width * 0.06)); ctx.font = `bold ${fontSize}px sans-serif`; const words = text.split(/\s+/); const lines = []; let line = ''; for (const w of words) { const test = line ? line + ' ' + w : w; if (ctx.measureText(test).width > maxWidth && line) { lines.push(line); line = w } else line = test } if (line) lines.push(line); const showLines = lines.slice(-2); const lineH = fontSize + 8; const barH = showLines.length * lineH + 18; const y0 = canvas.height - barH; ctx.fillStyle = 'rgba(0,0,0,0.68)'; ctx.fillRect(0, y0, canvas.width, barH); ctx.fillStyle = 'white'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; showLines.forEach((ln, i) => { ctx.fillText(ln, canvas.width / 2, y0 + 11 + lineH / 2 + i * lineH) }) } catch {} }
   async function patchMp4DurationFast(blob, totalSeconds) { try { const buf = await blob.arrayBuffer(); const view = new DataView(buf); const bytes = new Uint8Array(buf); function getType(off) { return String.fromCharCode(bytes[off], bytes[off+1], bytes[off+2], bytes[off+3]) } function getSize(off) { let size = view.getUint32(off); if (size === 1) return Number(view.getBigUint64(off + 8)); if (size === 0) return buf.byteLength - off; return size } function walk(start, end) { let off = start; while (off + 8 <= end) { const size = getSize(off); if (size < 8) break; const type = getType(off + 4); const contentStart = off + 8; const contentEnd = off + size; if (type === 'mvhd') { const version = bytes[contentStart]; if (version === 0) { const timescaleOff = contentStart + 4 + 4 + 4; const timescale = view.getUint32(timescaleOff); if (timescale > 0 && timescale < 200000) view.setUint32(timescaleOff + 4, Math.floor(timescale * totalSeconds)) } else { const timescaleOff = contentStart + 4 + 8 + 8; const timescale = view.getUint32(timescaleOff); if (timescale > 0 && timescale < 200000) { view.setUint32(timescaleOff + 4, 0); view.setUint32(timescaleOff + 8, Math.floor(timescale * totalSeconds)) } } } else if (type === 'tkhd') { const version = bytes[contentStart]; if (version === 0) { const durationOff = contentStart + 4 + 4 + 4 + 4 + 4; view.setUint32(durationOff, Math.floor(1000 * totalSeconds)) } else { const durationOff = contentStart + 4 + 8 + 8 + 4 + 4; view.setUint32(durationOff, 0); view.setUint32(durationOff + 4, Math.floor(1000 * totalSeconds)) } } else if (type === 'mdhd') { const version = bytes[contentStart]; if (version === 0) { const timescaleOff = contentStart + 4 + 4 + 4; const timescale = view.getUint32(timescaleOff); if (timescale > 0 && timescale < 200000) view.setUint32(timescaleOff + 4, Math.floor(timescale * totalSeconds)) } else { const timescaleOff = contentStart + 4 + 8 + 8; const timescale = view.getUint32(timescaleOff); if (timescale > 0 && timescale < 200000) { view.setUint32(timescaleOff + 4, 0); view.setUint32(timescaleOff + 8, Math.floor(timescale * totalSeconds)) } } } if (['moov', 'trak', 'mdia', 'minf', 'stbl'].includes(type)) { walk(contentStart, contentEnd) } off += size } } walk(0, buf.byteLength); return new Blob([buf], { type: 'video/mp4' }) } catch (e) { console.warn('Patch failed', e); return blob } }
   function downloadHighlight() { if (!highlightUrl) return; setStatus('Freeing memory for download... please wait 2s, then download will start. Do not tap again.'); try { const videos = document.querySelectorAll('video'); videos.forEach(v => { try { v.pause(); v.removeAttribute('src'); v.load() } catch {} }) } catch {}; setTranscriptPreview(''); setReadyClips(null); setTimeout(() => { const a = document.createElement('a'); a.href = highlightUrl; a.download = highlightIsMp4 ? 'highlight.mp4' : 'highlight.webm'; document.body.appendChild(a); a.click(); setTimeout(() => { try { a.remove() } catch {} }, 500); setStatus('Download started. If browser asks, tap Keep / Download anyway.') }, 1500) }
   async function handleFileSelect(e) { const picked = e.target.files[0]; if (!picked) return; setFile(picked); setProgress(0); setStatus(''); setHighlightUrl(null); setHighlightBlob(null); setHighlightIsMp4(false); setReadyClips(null); setNeedLowMemoryTap(false); setStatus('Locking file in... copying to memory so Android cannot revoke it. Do not leave this page.'); try { const buf = await picked.arrayBuffer(); const memBlob = new Blob([buf], { type: picked.type || 'video/mp4' }); ref.current.fileCopy = memBlob; ref.current.fileName = picked.name; ref.current.fileCopyFile = new File([buf], picked.name, { type: picked.type || 'video/mp4' }); setStatus('File locked in ✅ (in-memory copy). Ready. Tap Generate Highlight.') } catch (err) { ref.current.fileCopy = picked; ref.current.fileName = picked.name; setStatus('File locked in ✅ Ready. Tap Generate Highlight.') } }
@@ -53,7 +53,7 @@ export default function Home() {
       const clips = [...clipsRaw].sort((a, b) => a.start - b.start)
       const totalSec = clips.reduce((s, c) => s + (c.end - c.start), 0)
       setHighlightUrl(null); setHighlightBlob(null); setHighlightIsMp4(false)
-      setStatus(`Building highlight with captions... ${clips.length} clips, ~${Math.round(totalSec)}s. Keep this tab open.`)
+      setStatus(`Building highlight with flowing captions... ${clips.length} clips, ~${Math.round(totalSec)}s. Keep this tab open.`)
       const video = document.createElement('video')
       video.muted = false; video.playsInline = true; video.preload = 'auto'
       video.src = URL.createObjectURL(fileCopy)
@@ -64,7 +64,7 @@ export default function Home() {
       const vw = video.videoWidth || 720; const vh = video.videoHeight || 1280
       if (Math.max(vw, vh) > 480) { const sc = 480 / Math.max(vw, vh); canvas.width = Math.round(vw * sc / 2) * 2; canvas.height = Math.round(vh * sc / 2) * 2 } else { canvas.width = vw; canvas.height = vh }
       const ctx = canvas.getContext('2d')
-      const stream = canvas.captureStream(15)
+      const stream = canvas.captureStream(30)
       try { const vs = video.captureStream ? video.captureStream() : video.mozCaptureStream(); if (vs && vs.getAudioTracks().length) { for (const t of vs.getAudioTracks()) stream.addTrack(t) } } catch {}
       const mime = getRecorderMime()
       const rec = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: 80000, audioBitsPerSecond: 32000 } : { videoBitsPerSecond: 80000, audioBitsPerSecond: 32000 })
@@ -74,15 +74,16 @@ export default function Home() {
       rec.start(250)
       for (let ci = 0; ci < clips.length; ci++) {
         const c = clips[ci]
-        setStatus(`Recording clip ${ci+1}/${clips.length} (${Math.round(c.start)}s)... with captions, don't tap.`)
+        const phrases = getClipPhrases(c)
+        setStatus(`Recording clip ${ci+1}/${clips.length} (${Math.round(c.start)}s)... flowing captions, don't tap.`)
         video.currentTime = c.start
         await new Promise(r => { video.onseeked = r; setTimeout(r, 800) })
         const clipDur = c.end - c.start
         const startAt = performance.now()
         try { await video.play() } catch { video.muted = true; await video.play(); setTimeout(() => { video.muted = false }, 300) }
         while (performance.now() - startAt < clipDur * 1000) {
-          try { ctx.drawImage(video, 0, 0, canvas.width, canvas.height); drawCaption(ctx, canvas, getCaptionForTime(video.currentTime)) } catch {}
-          await new Promise(r => setTimeout(r, 33))
+          try { ctx.drawImage(video, 0, 0, canvas.width, canvas.height); drawFlowingCaption(ctx, canvas, phrases, (performance.now() - startAt) / 1000) } catch {}
+          await new Promise(r => setTimeout(r, 16))
           if (video.currentTime >= c.end) break
         }
         try { video.pause() } catch {}
@@ -96,14 +97,14 @@ export default function Home() {
       if (isMp4) blob = await patchMp4DurationFast(blob, totalSec)
       const url = URL.createObjectURL(blob)
       setHighlightBlob(blob); setHighlightUrl(url); setHighlightIsMp4(isMp4)
-      setStatus(`Done! ONE highlight with captions - ${clips.length} clips, ${Math.round(totalSec)}s, ${(blob.size/1024/1024).toFixed(1)} MB. Tap Download.`)
+      setStatus(`Done! ONE highlight with flowing captions - ${clips.length} clips, ${Math.round(totalSec)}s, ${(blob.size/1024/1024).toFixed(1)} MB. Tap Download.`)
     } catch (e) { console.error(e); setStatus('Highlight ERROR: ' + (e?.message || String(e))) }
   }
   return (
     <div style={{ maxWidth:500, margin:'40px auto', padding:20, fontFamily:'sans-serif' }}>
       <h1>VideoHighlighter 🎬</h1>
       <p>Works in any browser - Chrome, Firefox, Safari, Samsung Internet, Opera, Brave, Edge. No specific browser needed.</p>
-      <p style={{ fontSize:13, color:'#555' }}>5 mins highlight per 20 mins video, complete statements only. Works on WiFi or mobile data. Hardware encoder - small file, perfect sync. Now with burned-in captions.</p>
+      <p style={{ fontSize:13, color:'#555' }}>5 mins highlight per 20 mins video, complete statements only. Works on WiFi or mobile data. Hardware encoder - small file, perfect sync. Now with flowing captions.</p>
       <input type="file" accept="video/*" onChange={handleFileSelect} />
       {file && <p style={{fontSize:14}}>Selected: {file.name} - {formatSize(file.size)}</p>}
       <br/>
@@ -119,7 +120,7 @@ export default function Home() {
       {progress>0 && <div style={{background:'#eee', height:12, borderRadius:6}}><div style={{width:`${progress}%`, background:'black', height:12, borderRadius:6}} /></div>}
       {progress>0 && <p>{progress}% uploaded</p>}
       {highlight && <p style={{fontSize:13, color:'green'}}>Saved in R2 as: {highlight}</p>}
-      {highlightUrl && (<div style={{marginTop:20}}><h3>Your Highlight - ONE file {highlightIsMp4 ? '(MP4)' : '(WebM)'}:</h3><video src={highlightUrl} controls style={{width:'100%', borderRadius:10}} /><br/><button onClick={downloadHighlight} style={{display:'inline-block', marginTop:10, padding:'12px 20px', background:'black', color:'white', borderRadius:8, border:'none', cursor:'pointer'}}>{highlightIsMp4 ? 'Download Highlight MP4 ⬇️' : 'Download Highlight WebM ⬇️'}</button><p style={{fontSize:12, color:'#555'}}>Works in any browser. Complete statements. Hardware encoder - small file, perfect sync. Captions burned-in.</p></div>)}
+      {highlightUrl && (<div style={{marginTop:20}}><h3>Your Highlight - ONE file {highlightIsMp4 ? '(MP4)' : '(WebM)'}:</h3><video src={highlightUrl} controls style={{width:'100%', borderRadius:10}} /><br/><button onClick={downloadHighlight} style={{display:'inline-block', marginTop:10, padding:'12px 20px', background:'black', color:'white', borderRadius:8, border:'none', cursor:'pointer'}}>{highlightIsMp4 ? 'Download Highlight MP4 ⬇️' : 'Download Highlight WebM ⬇️'}</button><p style={{fontSize:12, color:'#555'}}>Works in any browser. Complete statements. Hardware encoder - small file, perfect sync. Flowing captions.</p></div>)}
     </div>
   )
 }
