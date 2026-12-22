@@ -61,8 +61,21 @@ export default function Home() {
       const vw = video.videoWidth || 720; const vh = video.videoHeight || 1280
       if (Math.max(vw, vh) > 480) { const sc = 480 / Math.max(vw, vh); canvas.width = Math.round(vw * sc / 2) * 2; canvas.height = Math.round(vh * sc / 2) * 2 } else { canvas.width = vw; canvas.height = vh }
       const ctx = canvas.getContext('2d')
-      const stream = canvas.captureStream(15)
-      try { const vs = video.captureStream ? video.captureStream() : video.mozCaptureStream(); if (vs && vs.getAudioTracks().length) { for (const t of vs.getAudioTracks()) stream.addTrack(t) } } catch {}
+      const stream = canvas.captureStream(30)
+      let audioCtx2 = null
+      try {
+        const vs = video.captureStream ? video.captureStream() : video.mozCaptureStream()
+        if (vs && vs.getAudioTracks().length) {
+          try {
+            audioCtx2 = new (window.AudioContext || window.webkitAudioContext)()
+            const src = audioCtx2.createMediaStreamSource(new MediaStream([vs.getAudioTracks()[0]]))
+            const delayNode = audioCtx2.createDelay(1.0); delayNode.delayTime.value = 0.25
+            const dest = audioCtx2.createMediaStreamDestination()
+            src.connect(delayNode); delayNode.connect(dest)
+            for (const t of dest.stream.getAudioTracks()) stream.addTrack(t)
+          } catch { for (const t of vs.getAudioTracks()) stream.addTrack(t) }
+        }
+      } catch {}
       const mime = getRecorderMime()
       const rec = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: 80000, audioBitsPerSecond: 32000 } : { videoBitsPerSecond: 80000, audioBitsPerSecond: 32000 })
       const chunks = []
@@ -77,9 +90,9 @@ export default function Home() {
         const clipDur = c.end - c.start
         const startAt = performance.now()
         try { await video.play() } catch { video.muted = true; await video.play(); setTimeout(() => { video.muted = false }, 300) }
-        while (performance.now() - startAt < clipDur * 1000) {
+        while (video.currentTime < c.end && performance.now() - startAt < (clipDur + 2) * 1000) {
           try { ctx.drawImage(video, 0, 0, canvas.width, canvas.height) } catch {}
-          await new Promise(r => setTimeout(r, 33))
+          await new Promise(r => setTimeout(r, 16))
           if (video.currentTime >= c.end) break
         }
         try { video.pause() } catch {}
@@ -88,6 +101,7 @@ export default function Home() {
       try { video.pause() } catch {}
       await stopped
       try { video.remove() } catch {}
+      try { audioCtx2 && audioCtx2.close() } catch {}
       const isMp4 = mime.includes('mp4')
       let blob = new Blob(chunks, { type: isMp4 ? 'video/mp4' : 'video/webm' })
       if (isMp4) blob = await patchMp4DurationFast(blob, totalSec)
